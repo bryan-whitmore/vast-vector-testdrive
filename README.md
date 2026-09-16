@@ -54,7 +54,7 @@ scripts measure and print their own.
 | Script | What it does |
 |---|---|
 | `create_vector_table.py` | Creates the cosine-indexed table idempotently, verifies an existing table against the expected contract, and optionally smoke-tests it with a real insert and search. |
-| `generate_vector_data.py` | Generates clustered, unit-normalized synthetic embeddings with provenance metadata and inserts them in batches. Resumes from the highest id already present. |
+| `generate_vector_data.py` | Generates clustered, unit-normalized synthetic embeddings with provenance metadata and inserts them in batches. Needs an existing table unless given `--create`. Resumes from the highest id already present. |
 | `query_vector_rolling.py` | Runs N-nearest-neighbour queries through M parallel sessions while a background thread rolls the population of query vectors, then reports throughput and latency percentiles. |
 
 Table schema created by the first script:
@@ -160,6 +160,10 @@ structure (check `--sigma`) or something is wrong with the index.
 Run it again to add more rows — it resumes from the highest id present rather
 than duplicating.
 
+This step needs the table to exist already. It does not create one unless you
+pass `--create`, so that a mistyped `--table` fails loudly instead of quietly
+building a second table alongside the one you meant.
+
 ### 3. Query under load
 
 ```bash
@@ -226,7 +230,8 @@ round-robin:
 export VASTDB_ENDPOINTS=http://10.0.0.1,http://10.0.0.2,http://10.0.0.3
 
 # generator: 12 client threads spread over 3 CNodes, 4 per node
-python generate_vector_data.py --rows 1000000 --workers 12 --endpoints "$VASTDB_ENDPOINTS"
+python generate_vector_data.py --create --rows 1000000 --workers 12 \
+  --endpoints "$VASTDB_ENDPOINTS"
 
 # query: 6 sessions spread over 3 CNodes, 2 per node
 python query_vector_rolling.py --sessions 6 --endpoints "$VASTDB_ENDPOINTS"
@@ -296,7 +301,7 @@ dimensions; the array is built once and shared across worker threads.
 | 1B | `1000000` | 1,000 | 8.2 GB | around a minute |
 
 ```bash
-python generate_vector_data.py --rows 10000000 --clusters 10000 --workers 6
+python generate_vector_data.py --create --rows 10000000 --clusters 10000 --workers 6
 ```
 
 Adjust from there rather than treating it as fixed:
@@ -351,6 +356,10 @@ disjoint id range with `--start-id` instead. That also skips the resume query,
 which reads the whole id column and is not viable at a billion rows.
 
 #### Partitioning
+
+Create the table once before starting — with `create_vector_table.py`, or by
+letting the first shard run alone with `--create` — rather than passing
+`--create` on every machine.
 
 For `N` machines loading `R` rows total, machine `i` (counting from zero) runs:
 
@@ -556,7 +565,7 @@ Module constants worth knowing:
 | `--model` | `text-embedding-3-small` | Value for the `model` column. |
 | `--version` | `v1` | Value for the `version` column. |
 | `--doc-bucket` | `--bucket` | Value for the `doc_bucket` column, if your documents live somewhere other than the database bucket. |
-| `--create` | off | Create the table first if absent, using the same contract as `create_vector_table.py`. |
+| `--create` | off | Create the table if absent, using the same contract as `create_vector_table.py`. Without it, a missing table is an error. |
 | `--verify` | off | After loading, search with a stored vector and report how many neighbours share its cluster. |
 | `--bucket` `--schema` `--table` | environment | Target namespace. |
 

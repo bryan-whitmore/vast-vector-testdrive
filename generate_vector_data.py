@@ -333,16 +333,34 @@ def main() -> None:
 
     # The table's real dimensions win over --dims; a mismatch is fatal because
     # the vector column is create-time schema and cannot be altered.
+    # Capture a lookup failure rather than raising inside the transaction: an
+    # exception crossing the context manager makes the SDK log a rollback
+    # traceback, which buries the message this is trying to show.
+    missing = None
     with session.transaction() as tx:
-        table = tx.bucket(args.bucket).schema(args.schema).table(args.table)
-        actual_dims = table_dims(table)
-        index = table.vector_index
-        if args.start_id is None:
-            start_id = resume_start_id(table)
+        try:
+            table = tx.bucket(args.bucket).schema(args.schema).table(args.table)
+        except Exception as exc:
+            missing = exc
         else:
-            # Skip the resume query entirely: it reads the whole id column, and
-            # a sharded run must not infer its base from other shards' rows.
-            start_id = args.start_id
+            actual_dims = table_dims(table)
+            index = table.vector_index
+            if args.start_id is None:
+                start_id = resume_start_id(table)
+            else:
+                # Skip the resume query entirely: it reads the whole id column,
+                # and a sharded run must not infer its base from other shards.
+                start_id = args.start_id
+
+    if missing is not None:
+        raise SystemExit(
+            f"cannot open {target}: {type(missing).__name__}\n"
+            f"This script does not create the table unless asked. Either:\n"
+            f"  create it first:  create_vector_table.py --dims {args.dims}\n"
+            f"  or add --create:   generate_vector_data.py --create "
+            f"--dims {args.dims} --rows {args.rows} ...\n"
+            f"If you expected it to exist, check VASTDB_BUCKET, VASTDB_SCHEMA "
+            f"and VASTDB_TABLE.")
 
     if actual_dims != args.dims:
         raise SystemExit(
