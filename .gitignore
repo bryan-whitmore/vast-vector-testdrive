@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+
+# never commit real configuration; the template is the only tracked variant
+.env
+.env.*
+!.env.example
+*.lock
