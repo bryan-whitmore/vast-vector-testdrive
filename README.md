@@ -358,6 +358,116 @@ usually the wrong tool. Cluster labels in `doc_path` are per-run indices, so
 space. That makes the labels ambiguous and `--verify`'s cluster check
 meaningless on the mixed table. Prefer raising `--clusters` in a single run.
 
+### Sharding a load across several client machines
+
+One client saturates well before the cluster does, so large loads are worth
+splitting. The generator has no locking — concurrent runs would each resume from
+the same `max(id)+1` and allocate overlapping ids — so each machine is given a
+disjoint id range with `--start-id` instead. That also skips the resume query,
+which reads the whole id column and is not viable at a billion rows.
+
+#### Partitioning
+
+For `N` machines loading `R` rows total, machine `i` (counting from zero) runs:
+
+```bash
+python generate_vector_data.py \
+  --start-id $(( i * R / N )) \
+  --rows     $(( R / N )) \
+  --seed 7 --ts-start 2026-01-01T00:00:00 \
+  --clusters 1000000 --dims 2048 \
+  --workers 6 --endpoints "$VASTDB_ENDPOINTS"
+```
+
+These must be **identical on every shard**, or the shards will not describe one
+dataset:
+
+| Flag | Why |
+|---|---|
+| `--seed` | Centroid layout comes from the seed alone. Different seeds mean each shard's `c<N>` labels refer to unrelated regions of space. |
+| `--clusters` | Same reason — the layout is a function of `(seed, clusters)`. |
+| `--ts-start` | `ts` is derived from the id, so a shared anchor is what makes the timestamps one continuous timeline. Without it each shard anchors to its own wall clock and the timeline is incoherent; the generator warns when `--start-id` is passed without it. |
+| `--ts-interval-us`, `--dims`, `--model`, `--version` | Consistency of the resulting dataset. |
+
+Because `ts` is a pure function of the id, disjoint id ranges produce disjoint,
+correctly ordered time ranges automatically. Two shards of 5,000 rows at the
+default interval line up exactly:
+
+```
+shard 0  ids 0-4999      ts 2026-01-01 00:00:00   to 2026-01-01 00:08:19.900000
+shard 1  ids 5000-9999   ts 2026-01-01 00:08:20   to 2026-01-01 00:16:39.900000
+```
+
+#### The data's time span
+
+`--ts-interval-us` decides how much simulated time the dataset covers, and the
+default is far too fine-grained for very large loads. At 100,000 microseconds
+per row, a billion rows spans about **3.2 years**. Pick the interval from the
+span you want:
+
+| Desired span over 1B rows | `--ts-interval-us` |
+|---|---|
+| 1 day | `86` |
+| 30 days | `2592` |
+| 1 year | `31536` |
+| 3.2 years (default) | `100000` |
+
+If you are filtering by `ts` in query tests, this determines how selective a
+given time window is, so it is worth choosing deliberately rather than
+inheriting.
+
+#### Wall-clock and capacity planning
+
+Work from a measured single-client rate rather than an assumed one. Run one
+shard of a few million rows first, take its reported rows/s, then:
+
+```
+seconds ≈ total_rows / (per_client_rate × clients)
+```
+
+On the development cluster a single client sustained roughly 20k rows/s at 2048
+dimensions with six workers, which puts a billion rows near 14 hours on one
+machine and under two hours across eight — **provided the cluster absorbs the
+aggregate**. It will not scale indefinitely: a single client already sat at the
+write path's limit, not its own, so adding machines runs into a cluster ceiling
+this project has not measured. Ramp up, watch the per-shard rates, and stop
+adding clients when the per-client rate starts dropping.
+
+Two other numbers to size before starting:
+
+- **Storage.** A billion 2048-dimension `float32` vectors is about **8.2 TB** of
+  vector payload alone, before ids, timestamps, strings, and index overhead.
+- **Client memory.** Each machine builds its own centroid array, since they are
+  separate processes on separate hosts. At the suggested 1,000,000 clusters that
+  is 8.2 GB *per machine*, not 8.2 GB shared.
+
+#### Verifying and recovering
+
+Check each shard's range independently rather than trusting a total:
+
+```sql
+SELECT count(*), min(id), max(id)
+FROM "<bucket>/<schema>"."<table>"
+WHERE id >= <shard_start> AND id < <shard_start> + <shard_rows>
+```
+
+Run that through the Query Engine — aggregates there are cheap, whereas counting
+by reading the id column over RPC is not. Note that `count(distinct ...)` is not
+currently supported.
+
+Nothing enforces id uniqueness, so **re-running a failed shard appends
+duplicates instead of replacing them**. To recover, count what actually landed
+in that shard's range and run only the remainder:
+
+```bash
+# shard 3 of 8 was meant to load ids 375000000-499999999 but stopped at 410000000
+python generate_vector_data.py --start-id 410000000 --rows 89999999 ...
+```
+
+Keep the same `--seed` and `--ts-start` on the retry and the recovered rows stay
+consistent with everything else, because each batch's data is a function of
+`(seed, start_id)` alone.
+
 ### What to expect, in relative terms
 
 Measured on one development cluster: a 16-core client, three CNode VIPs, 100k
@@ -462,6 +572,7 @@ Module constants worth knowing:
 | `--dims` | `2048` | Expected vector dimensions. Checked against the table and fatal on mismatch. |
 | `--clusters` | `64` | Number of centroids. **Not** derived from `--rows`; pick it so rows-per-cluster suits the neighbourhood size you need. See [Choosing --clusters](#choosing---clusters-for-your-row-count). |
 | `--sigma` | `0.35` | Jitter norm relative to the unit centroid, scaled by `1/sqrt(dims)` so it means the same thing at any dimensionality. Higher is more diffuse; push it high enough and cluster structure disappears. |
+| `--start-id` | resume from `max(id)+1` | Explicit first id. Required to shard a load across machines, and skips the id-column scan that resume performs. See [Sharding](#sharding-a-load-across-several-client-machines). |
 | `--seed` | `0` | Seeds the centroid layout, so the same seed gives the same vector space. |
 | `--ts-interval-us` | `100000` | Microseconds between consecutive rows' `ts` values. |
 | `--ts-start` | `now - rows*interval` | ISO timestamp for id 0. Set it explicitly for reproducible timestamps. |

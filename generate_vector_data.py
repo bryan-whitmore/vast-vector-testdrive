@@ -74,11 +74,18 @@ enough, a single endpoint becomes the ceiling. Measure before assuming.
 Determinism is preserved regardless of worker count: each batch seeds its own
 generator from (--seed, start_id), so thread scheduling cannot change the data.
 
-Resume
-------
+Resume and sharding
+-------------------
 Re-running continues from max(id) + 1 rather than reinserting, so the script can
-be run repeatedly to grow the table. This assumes it is the only writer; there
-is no locking here. Two concurrent runs would allocate overlapping ids.
+be run repeatedly to grow the table. That resume query reads the whole id
+column, which is cheap at millions of rows and not at billions.
+
+There is no locking, so two concurrent runs both read the same max(id) and
+allocate overlapping ids. To load from several machines at once, give each one a
+disjoint range with --start-id and skip the resume query altogether. Every shard
+must share --seed, --clusters, and --ts-start, or the shards will not describe
+one coherent dataset. Nothing enforces id uniqueness, so re-running a shard
+appends duplicates rather than replacing them.
 """
 
 import argparse
@@ -271,6 +278,11 @@ def main() -> None:
     parser.add_argument("--sigma", type=float, default=DEFAULT_SIGMA,
                         help="jitter norm relative to the unit centroid, scaled by "
                              f"1/sqrt(dims); higher = more diffuse (default {DEFAULT_SIGMA})")
+    parser.add_argument("--start-id", type=int, default=None,
+                        help="explicit first id, instead of resuming from "
+                             "max(id)+1. Required to shard one load across "
+                             "several client machines, and avoids scanning the "
+                             "whole id column on very large tables")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--ts-interval-us", type=int, default=DEFAULT_TS_INTERVAL_US)
     parser.add_argument("--ts-start", default=None,
@@ -294,6 +306,14 @@ def main() -> None:
         parser.error("--clusters must be positive")
     if args.workers <= 0:
         parser.error("--workers must be positive")
+    if args.start_id is not None and args.start_id < 0:
+        parser.error("--start-id must not be negative")
+    if args.start_id is not None and not args.ts_start:
+        # ts is a function of id, so shards that pick their own ts_start from
+        # their own wall clock produce an incoherent timeline.
+        print("WARNING: --start-id without --ts-start. Each run anchors ts to "
+              "its own clock, so sharded loads will not share one timeline. "
+              "Pass the same --ts-start to every shard.")
 
     # A flag wins over the environment; _env only fires when neither is set.
     args.bucket = args.bucket or cvt._env("VASTDB_BUCKET")
@@ -317,7 +337,12 @@ def main() -> None:
         table = tx.bucket(args.bucket).schema(args.schema).table(args.table)
         actual_dims = table_dims(table)
         index = table.vector_index
-        start_id = resume_start_id(table)
+        if args.start_id is None:
+            start_id = resume_start_id(table)
+        else:
+            # Skip the resume query entirely: it reads the whole id column, and
+            # a sharded run must not infer its base from other shards' rows.
+            start_id = args.start_id
 
     if actual_dims != args.dims:
         raise SystemExit(
