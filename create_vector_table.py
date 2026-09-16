@@ -58,6 +58,7 @@ something any flag here can work around.
 
 import argparse
 import datetime as dt
+import logging
 import os
 import sys
 import warnings
@@ -70,6 +71,28 @@ from vastdb._internal import VectorIndexSpec
 
 # The ADBC layer cannot disable autocommit; the warning is expected and noisy.
 warnings.filterwarnings("ignore", message="Cannot disable autocommit")
+
+
+class _DropConcurrencyHeuristicNotice(logging.Filter):
+    """Drop one specific SDK warning, leaving every other diagnostic intact.
+
+    vastdb.table logs "Using the number of endpoints as a heuristic for
+    concurrency." at WARNING on each select that does not set an explicit
+    concurrency. It is normal operation, not a problem, and it interleaves with
+    progress output on anything that selects repeatedly. Matching the message
+    keeps the rest of the SDK's logging -- including real warnings from the same
+    logger -- untouched.
+    """
+
+    NOTICE = "heuristic for concurrency"
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return self.NOTICE not in record.getMessage()
+
+
+# Attached to the emitting logger itself: a filter on a logger applies to
+# records logged through it, not to records propagated up from children.
+logging.getLogger("vastdb.table").addFilter(_DropConcurrencyHeuristicNotice())
 
 def _env(name: str, default: str | None = None) -> str:
     """Read required configuration from the environment, or exit saying what is missing."""
