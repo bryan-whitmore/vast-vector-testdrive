@@ -32,6 +32,31 @@ Vectors are L2-normalized. The index metric is native 'cosine' so this is not
 required for correct ranking, but unit vectors keep distances directly
 comparable to 1 - cos and make the ip fallback path behave identically.
 
+Parallelism
+-----------
+--workers runs concurrent build-and-insert threads, and --endpoints pins them
+round-robin to specific CNode VIPs. They address different bottlenecks and are
+most useful together:
+
+- A serial run alternates between building a batch (CPU, network idle) and
+  inserting it (network, CPU idle), so it wastes roughly half of both. Workers
+  overlap those phases. NumPy releases the GIL for the large array operations,
+  so threads do get real overlap on vector generation.
+- insert() has no server-side fan-out: it posts to whatever endpoint its session
+  was opened with. Without --endpoints every worker hits the single CNode that
+  the endpoint name resolves to, however many workers there are.
+
+Match --workers to client cores and --endpoints to the CNodes you want to load,
+and prefer a worker count that is a multiple of the endpoint count so the
+round-robin comes out even.
+
+Whether either helps depends on which side is saturated first. On a client too
+slow to saturate one CNode, adding endpoints changes nothing; on a client fast
+enough, a single endpoint becomes the ceiling. Measure before assuming.
+
+Determinism is preserved regardless of worker count: each batch seeds its own
+generator from (--seed, start_id), so thread scheduling cannot change the data.
+
 Resume
 ------
 Re-running continues from max(id) + 1 rather than reinserting, so the script can
@@ -41,6 +66,8 @@ is no locking here. Two concurrent runs would allocate overlapping ids.
 
 import argparse
 import datetime as dt
+import queue
+import threading
 import time
 
 import numpy as np
@@ -55,6 +82,7 @@ DEFAULT_BATCH_SIZE = 1_000
 DEFAULT_CLUSTERS = 64
 DEFAULT_SIGMA = 0.35
 DEFAULT_TS_INTERVAL_US = 100_000
+DEFAULT_WORKERS = 1
 DEFAULT_MODEL = "text-embedding-3-small"
 DEFAULT_VERSION = "v1"
 
@@ -163,6 +191,50 @@ def verify(session, dims: int, top_k: int = 10, probe_scan: int = 256) -> None:
         print("  WARNING: the probe did not retrieve itself at distance ~0")
 
 
+def insert_worker(
+    *, worker: int, endpoint: str, jobs: queue.Queue, args, schema, centroids,
+    ts_start, doc_bucket: str, progress: dict, lock: threading.Lock,
+    errors: list,
+) -> None:
+    """Build and insert batches until the job queue is empty.
+
+    Building happens in the worker so that generation is parallel too; doing it
+    in the main thread would serialize the CPU half of the work and leave the
+    insert threads waiting on it.
+    """
+    try:
+        session = cvt.connect(use_adbc=False, endpoint=endpoint)
+        while True:
+            try:
+                start_id, count = jobs.get_nowait()
+            except queue.Empty:
+                return
+
+            # Seeded per batch, not per worker: the data is then a function of
+            # (--seed, start_id) alone and cannot vary with thread scheduling.
+            rng = np.random.default_rng([args.seed, start_id])
+            batch = build_batch(
+                start_id=start_id, count=count, dims=args.dims,
+                centroids=centroids, sigma=args.sigma, ts_start=ts_start,
+                ts_interval_us=args.ts_interval_us, model=args.model,
+                version=args.version, doc_bucket=doc_bucket, rng=rng,
+                schema=schema,
+            )
+            with session.transaction() as tx:
+                tx.bucket(args.bucket).schema(args.schema).table(args.table).insert(batch)
+
+            with lock:
+                progress["rows"] += count
+                progress["batches"] += 1
+                done, total = progress["rows"], progress["total"]
+                elapsed = time.monotonic() - progress["began"]
+                if (progress["batches"] % progress["every"] == 0) or done == total:
+                    print(f"  inserted {done}/{total} rows "
+                          f"({done / elapsed:,.0f} rows/s)")
+    except Exception as exc:
+        errors.append((worker, exc))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--rows", type=int, default=DEFAULT_ROWS,
@@ -171,6 +243,13 @@ def main() -> None:
                         help=f"rows per insert (default {DEFAULT_BATCH_SIZE})")
     parser.add_argument("--dims", type=int, default=DEFAULT_DIMS,
                         help=f"vector dimensions (default {DEFAULT_DIMS})")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                        help="concurrent build-and-insert threads; match to "
+                             f"client cores (default {DEFAULT_WORKERS})")
+    parser.add_argument("--endpoints", default=None,
+                        help="comma-separated CNode endpoints to pin workers to "
+                             "round-robin (default: $VASTDB_ENDPOINTS, else "
+                             "$VASTDB_ENDPOINT)")
     parser.add_argument("--clusters", type=int, default=DEFAULT_CLUSTERS)
     parser.add_argument("--sigma", type=float, default=DEFAULT_SIGMA,
                         help="jitter norm relative to the unit centroid, scaled by "
@@ -196,6 +275,8 @@ def main() -> None:
         parser.error("--rows and --batch-size must be positive")
     if args.clusters <= 0:
         parser.error("--clusters must be positive")
+    if args.workers <= 0:
+        parser.error("--workers must be positive")
 
     # A flag wins over the environment; _env only fires when neither is set.
     args.bucket = args.bucket or cvt._env("VASTDB_BUCKET")
@@ -205,9 +286,10 @@ def main() -> None:
     doc_bucket = args.doc_bucket or args.bucket
     schema = cvt.build_schema(args.dims)
 
-    session = cvt.connect(use_adbc=True)
+    endpoints = cvt.endpoint_list(args.endpoints)
+    session = cvt.connect(use_adbc=True, endpoint=endpoints[0])
     target = f"{args.bucket}/{args.schema}/{args.table}"
-    print(f"endpoint={cvt.VASTDB_ENDPOINT} target={target}")
+    print(f"endpoints={len(endpoints)} target={target}")
 
     if args.create:
         cvt.ensure_table(session, schema)
@@ -239,31 +321,50 @@ def main() -> None:
                     - dt.timedelta(microseconds=args.rows * args.ts_interval_us))
 
     centroids = make_centroids(args.clusters, args.dims, args.seed)
-    # Offsetting by start_id keeps resumed runs from repeating the same draws.
-    rng = np.random.default_rng([args.seed, start_id])
 
-    print(f"generating {args.rows} rows from id={start_id} in batches of "
-          f"{args.batch_size}: dims={args.dims} clusters={args.clusters} "
-          f"sigma={args.sigma}")
+    # Every batch is an independent job, so workers can take them in any order.
+    jobs: queue.Queue = queue.Queue()
+    offset = 0
+    while offset < args.rows:
+        count = min(args.batch_size, args.rows - offset)
+        jobs.put((start_id + offset, count))
+        offset += count
+    total_batches = jobs.qsize()
 
-    inserted = 0
-    began = time.monotonic()
-    while inserted < args.rows:
-        count = min(args.batch_size, args.rows - inserted)
-        batch = build_batch(
-            start_id=start_id + inserted, count=count, dims=args.dims,
-            centroids=centroids, sigma=args.sigma, ts_start=ts_start,
-            ts_interval_us=args.ts_interval_us, model=args.model,
-            version=args.version, doc_bucket=doc_bucket, rng=rng, schema=schema,
-        )
-        with session.transaction() as tx:
-            tx.bucket(args.bucket).schema(args.schema).table(args.table).insert(batch)
-        inserted += count
-        elapsed = time.monotonic() - began
-        print(f"  inserted {inserted}/{args.rows} rows "
-              f"({inserted / elapsed:,.0f} rows/s)")
+    print(f"generating {args.rows} rows from id={start_id} in {total_batches} "
+          f"batches of {args.batch_size}: dims={args.dims} "
+          f"clusters={args.clusters} sigma={args.sigma}")
+    print(f"{args.workers} worker(s) across {len(endpoints)} endpoint(s): "
+          + ", ".join(endpoints))
+    if args.workers % len(endpoints) and args.workers > len(endpoints):
+        print(f"NOTE: {args.workers} workers over {len(endpoints)} endpoints does "
+              "not divide evenly, so some CNodes take more load than others")
 
-    elapsed = time.monotonic() - began
+    progress = {"rows": 0, "batches": 0, "total": args.rows,
+                "began": time.monotonic(),
+                "every": max(1, total_batches // 10)}
+    lock = threading.Lock()
+    errors: list = []
+
+    workers = [threading.Thread(target=insert_worker, kwargs=dict(
+        worker=i, endpoint=endpoints[i % len(endpoints)], jobs=jobs, args=args,
+        schema=schema, centroids=centroids, ts_start=ts_start,
+        doc_bucket=doc_bucket, progress=progress, lock=lock, errors=errors),
+        name=f"loader-{i}") for i in range(args.workers)]
+
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+
+    if errors:
+        for worker, exc in errors[:5]:
+            print(f"worker {worker} failed: {type(exc).__name__}: {exc}")
+        raise SystemExit(f"{len(errors)} worker(s) failed; the table may be "
+                         "partially loaded -- re-run to resume from max(id)+1")
+
+    inserted = progress["rows"]
+    elapsed = time.monotonic() - progress["began"]
     print(f"done: {inserted} rows in {elapsed:.1f}s "
           f"({inserted / elapsed:,.0f} rows/s), ids {start_id}-{start_id + inserted - 1}")
     print(f"ts range {ts_start + dt.timedelta(microseconds=start_id * args.ts_interval_us)} "

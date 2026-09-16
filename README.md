@@ -91,6 +91,7 @@ All site-specific values come from the environment:
 | Variable | Required | Meaning |
 |---|---|---|
 | `VASTDB_ENDPOINT` | yes | HTTP(S) URL of the VAST Query Engine endpoint |
+| `VASTDB_ENDPOINTS` | no | comma-separated CNode VIPs, used as the default for `--endpoints` |
 | `VASTDB_ACCESS_KEY` | yes | access key for an identity with database permissions |
 | `VASTDB_SECRET_KEY` | yes | matching secret key |
 | `VASTDB_BUCKET` | yes | database (view/bucket) containing the schema |
@@ -210,6 +211,122 @@ mean something.
 
 `Ctrl-C` stops cleanly and still prints the full report.
 
+## Scaling across client cores and CNodes
+
+Two flags control how much of the client and the cluster a run actually uses.
+They address different bottlenecks, and on a well-matched system you want both.
+
+### `--workers` (generator only)
+
+A serial load alternates between building a batch — NumPy, CPU-bound, network
+idle — and inserting it — network-bound, CPU idle. That wastes roughly half of
+each. `--workers N` runs concurrent build-and-insert threads so the two phases
+overlap. NumPy releases the GIL during the large array operations, so threads
+get real parallelism on vector generation rather than just on I/O.
+
+Set it to roughly your core count. Beyond the point where inserts outrun
+generation, more workers stop helping, because generation is CPU-bound Python
+and eventually needs processes rather than threads to go faster.
+
+### `--endpoints` (both generator and query script)
+
+`insert()` has **no server-side fan-out**: it posts to whatever endpoint its
+session was opened with. A cluster's CNode VIPs usually sit behind one DNS name
+that resolves to only one of them, so without `--endpoints` every worker and
+every query session lands on a single CNode no matter how many you run.
+
+`--endpoints` takes a comma-separated list and pins workers or sessions to them
+round-robin:
+
+```bash
+export VASTDB_ENDPOINTS=http://10.0.0.1,http://10.0.0.2,http://10.0.0.3
+
+# generator: 12 client threads spread over 3 CNodes, 4 per node
+python generate_vector_data.py --rows 1000000 --workers 12 --endpoints "$VASTDB_ENDPOINTS"
+
+# query: 6 sessions spread over 3 CNodes, 2 per node
+python query_vector_rolling.py --sessions 6 --endpoints "$VASTDB_ENDPOINTS"
+```
+
+Prefer a worker or session count that is a multiple of the endpoint count, so
+the round-robin comes out even; the generator warns when it does not.
+
+The read path is different, and worth understanding before you tune it.
+`vector_search` takes no endpoint configuration at all — the Query Engine
+returns its own result-fetch address set and the ADBC driver connects to those
+VIPs itself. A single query session already spreads its result fetching across
+multiple CNodes without being told to. So on the query script, `--endpoints`
+controls where sessions *start* — control traffic, planning, transaction
+setup — not where bulk results stream from.
+
+A consequence worth knowing operationally: because those result-fetch
+addresses come from the server rather than from DNS, the client must be able to
+route to **all** of them. If one VIP is unreachable, queries can hang or fail on
+result fetch while DNS, authentication, and transaction setup all look perfectly
+healthy.
+
+### What to expect, in relative terms
+
+Measured on one development cluster: a 16-core client, three CNode VIPs, 100k
+rows at 2048 dimensions per data point. Treat the *shape* as transferable and
+the magnitudes as not.
+
+Generator, relative to a serial baseline:
+
+| Configuration | Relative throughput |
+|---|---|
+| 1 worker, 1 endpoint | 1.0x |
+| 6 workers, 1 endpoint | 3.6x |
+| 12 workers, 1 endpoint | 3.1x |
+| 6 workers, 3 endpoints | 3.3x |
+| 12 workers, 3 endpoints | 2.9x |
+
+Three things to take from that:
+
+- **Concurrency is the big win.** Going from serial to a handful of workers is
+  worth more than 3x, because it stops the CPU and the network taking turns.
+- **There is a knee, and past it you go backwards.** Twelve workers were
+  *slower* than six on this client. Batch building is partly GIL-bound Python —
+  NumPy releases the GIL for array math, but per-row string and timestamp
+  construction does not — so adding threads past the knee buys contention
+  instead of parallelism. Going faster than the knee needs processes, not more
+  threads.
+- **Endpoints did nothing measurable here**, and were marginally negative within
+  noise. That is the expected result for a client that cannot saturate a single
+  CNode: spreading work across nodes only helps once one node is the limit. An
+  earlier measurement of ours seemed to show a ~25% gain from pinning, which
+  vanished once warmup was discarded and the test order alternated — a good
+  reminder to be suspicious of a single favourable run.
+
+So why have `--endpoints` at all? Because the knee moves. A faster client, more
+cores, multiple loader processes, or a cluster with more CNodes all shift the
+bottleneck from the client to the node, and at that point a single endpoint
+becomes the ceiling and pinning is the only way past it. Set both flags
+together, measure, and let your own numbers decide.
+
+Query side, relative to a single session:
+
+| Sessions | Relative throughput |
+|---|---|
+| 1 | 1.0x |
+| 3 | 2.8x |
+| 6 | 5.1x |
+| 12 | 8.7x |
+
+Close to linear early, flattening as added concurrency turns into latency
+instead of queries per second. Per-session query counts stay even, so the
+flattening is the cluster, not scheduling.
+
+### A caution about measuring any of this
+
+On a shared cluster the same configuration against the same table varied by
+about 2x between runs. Measurements taken immediately after a large load were
+the least reliable of all: a query run started right after a 1M-row insert was
+roughly twice as slow as the same run against the same table minutes later, once
+background work had settled. Let the cluster quiesce before drawing conclusions,
+alternate the order of the configurations you are comparing, discard a warmup
+round, and prefer medians over best-of.
+
 ## Parameters
 
 ### `create_vector_table.py`
@@ -238,6 +355,8 @@ Module constants worth knowing:
 |---|---|---|
 | `--rows` | `10000` | Rows to insert this run, appended after the highest existing id. |
 | `--batch-size` | `1000` | Rows per insert call. Larger batches amortize round trips; very large ones raise memory use, at `dims` floats per row. |
+| `--workers` | `1` | Concurrent build-and-insert threads. Match to client cores. See [Scaling](#scaling-across-client-cores-and-cnodes). |
+| `--endpoints` | `$VASTDB_ENDPOINTS`, else `$VASTDB_ENDPOINT` | Comma-separated CNode endpoints; workers are pinned to them round-robin. Without this, every worker hits one CNode. |
 | `--dims` | `2048` | Expected vector dimensions. Checked against the table and fatal on mismatch. |
 | `--clusters` | `64` | Number of centroids. More clusters means smaller, tighter neighbourhoods. |
 | `--sigma` | `0.35` | Jitter norm relative to the unit centroid, scaled by `1/sqrt(dims)` so it means the same thing at any dimensionality. Higher is more diffuse; push it high enough and cluster structure disappears. |
@@ -250,6 +369,10 @@ Module constants worth knowing:
 | `--create` | off | Create the table first if absent, using the same contract as `create_vector_table.py`. |
 | `--verify` | off | After loading, search with a stored vector and report how many neighbours share its cluster. |
 | `--bucket` `--schema` `--table` | environment | Target namespace. |
+
+Data is deterministic regardless of `--workers`: each batch seeds its own
+generator from `(--seed, start_id)`, so thread scheduling cannot change what
+gets written.
 
 Two constraints to respect: the script assumes it is the **only writer** (there
 is no locking, so concurrent runs would allocate overlapping ids), and resuming
@@ -266,11 +389,22 @@ different strategy at hundreds of millions.
 | `--sessions` | `6` | Parallel query sessions, each with its own connection and transaction — the `M` in M-parallel. |
 | `--duration` | `30.0` | Seconds to run. |
 | `--queries` | `0` | Stop after this many queries; `0` means run until `--duration`. |
+| `--endpoints` | `$VASTDB_ENDPOINTS`, else `$VASTDB_ENDPOINT` | Comma-separated CNode endpoints; sessions are pinned to them round-robin. Controls where sessions *start*, not where results stream from — `vector_search` result fetch is spread by the driver regardless. |
 | `--tx-refresh` | `500` | Recycle each session's transaction every this many queries. Bounds how stale a session's snapshot can get, since a transaction never sees rows inserted after it opened. `0` never recycles. |
 | `--oversample` | `1.5` | Multiplier on random id draws, to absorb gaps in the id space from deletes. |
 | `--progress` | `5.0` | Seconds between progress lines. |
 | `--seed` | none | Seeds sampling for a reproducible query sequence. |
 | `--bucket` `--schema` `--table` | environment | Target namespace. |
+
+The rolling population is a uniform sample of the table. Each roll draws one
+uniformly random id, and because the generator assigns clusters per row
+independently of id, the refilled vectors are spread evenly over the centroids
+rather than converging on a few. Verified by drawing 1000 random ids from a 1M
+row table: all 64 clusters appeared, counts matched the uniform expectation, and
+a chi-square test came out comfortably within the plausible range. Oversampled
+fetches are shuffled before trimming, since rows come back in storage order
+rather than draw order and trimming the head of an ordered result would skew the
+population toward low ids.
 
 Reported metrics: **search latency** covers the `vector_search` call and the
 full result read; **loop latency** adds the population draw. No embedding

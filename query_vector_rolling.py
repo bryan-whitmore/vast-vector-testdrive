@@ -135,7 +135,7 @@ def fetch_vectors(table, ids: list[int]) -> list[tuple[int, list[float]]]:
 def sampler_thread(
     *, pool: VectorPool, requests: queue.Queue, stop: threading.Event,
     id_lo: int, id_hi: int, population: int, ready: threading.Event,
-    oversample: float, state: dict,
+    oversample: float, state: dict, endpoint: str,
 ) -> None:
     """Fill the population, then service roll requests until stopped.
 
@@ -144,7 +144,7 @@ def sampler_thread(
     up with an isin predicate; gaps in the domain just return fewer rows, so the
     draw is oversampled and trimmed.
     """
-    session = cvt.connect(use_adbc=False)
+    session = cvt.connect(use_adbc=False, endpoint=endpoint)
 
     def sample_n(count: int) -> list[tuple[int, list[float]]]:
         want = max(1, int(count * oversample))
@@ -152,7 +152,13 @@ def sampler_thread(
                                    min(want, id_hi - id_lo + 1))
         with session.transaction() as tx:
             table = tx.bucket(cvt.BUCKET_NAME).schema(cvt.SCHEMA_NAME).table(cvt.TABLE_NAME)
-            return fetch_vectors(table, candidates)[:count]
+            rows = fetch_vectors(table, candidates)
+        # Rows come back in storage order, not in the order the ids were drawn,
+        # so trimming the head of an oversampled fetch would systematically
+        # favour low ids. Shuffle before trimming to keep the population a
+        # uniform sample of the table.
+        random.shuffle(rows)
+        return rows[:count]
 
     try:
         began = time.monotonic()
@@ -183,10 +189,10 @@ def worker_thread(
     *, worker: int, pool: VectorPool, stats: Stats, stop: threading.Event,
     neighbors: int, roll_every: int, requests: queue.Queue,
     tx_refresh: int, counter: dict, counter_lock: threading.Lock,
-    index_info: dict,
+    index_info: dict, endpoint: str,
 ) -> None:
     """One query session: draw a vector, fetch its N nearest neighbours, repeat."""
-    session = cvt.connect(use_adbc=True)
+    session = cvt.connect(use_adbc=True, endpoint=endpoint)
     served = 0
 
     while not stop.is_set():
@@ -243,6 +249,10 @@ def main() -> None:
                         help="recycle each session's transaction every this many "
                              f"queries, bounding snapshot staleness "
                              f"(0 = never, default {DEFAULT_TX_REFRESH})")
+    parser.add_argument("--endpoints", default=None,
+                        help="comma-separated CNode endpoints; sessions are "
+                             "pinned to them round-robin (default: "
+                             "$VASTDB_ENDPOINTS, else $VASTDB_ENDPOINT)")
     parser.add_argument("--oversample", type=float, default=1.5,
                         help="id draw multiplier to cover gaps (default 1.5)")
     parser.add_argument("--progress", type=float, default=5.0,
@@ -264,11 +274,12 @@ def main() -> None:
     args.schema = args.schema or cvt._env("VASTDB_SCHEMA")
     args.table = args.table or cvt._env("VASTDB_TABLE")
     cvt.BUCKET_NAME, cvt.SCHEMA_NAME, cvt.TABLE_NAME = args.bucket, args.schema, args.table
+    endpoints = cvt.endpoint_list(args.endpoints)
     target = f"{args.bucket}/{args.schema}/{args.table}"
-    print(f"endpoint={cvt.VASTDB_ENDPOINT} target={target}")
+    print(f"endpoints={len(endpoints)} target={target}")
 
     # Preflight: prove the index exists and learn the id domain before loading up.
-    probe = cvt.connect(use_adbc=True)
+    probe = cvt.connect(use_adbc=True, endpoint=endpoints[0])
     with probe.transaction() as tx:
         try:
             table = tx.bucket(args.bucket).schema(args.schema).table(args.table)
@@ -305,7 +316,7 @@ def main() -> None:
     sampler = threading.Thread(target=sampler_thread, kwargs=dict(
         pool=pool, requests=requests, stop=stop, id_lo=id_lo, id_hi=id_hi,
         population=args.population, ready=ready, oversample=args.oversample,
-        state=state), name="sampler", daemon=True)
+        state=state, endpoint=endpoints[0]), name="sampler", daemon=True)
     sampler.start()
 
     print(f"sampling {args.population} starting vectors in the background...")
@@ -317,9 +328,12 @@ def main() -> None:
     workers = [threading.Thread(target=worker_thread, kwargs=dict(
         worker=i, pool=pool, stats=stats, stop=stop, neighbors=args.neighbors,
         roll_every=args.roll_every, requests=requests, tx_refresh=args.tx_refresh,
-        counter=counter, counter_lock=counter_lock, index_info=index_info),
+        counter=counter, counter_lock=counter_lock, index_info=index_info,
+        endpoint=endpoints[i % len(endpoints)]),
         name=f"session-{i}", daemon=True) for i in range(args.sessions)]
 
+    print(f"sessions pinned across {len(endpoints)} endpoint(s): "
+          + ", ".join(endpoints))
     print(f"{args.sessions} query sessions x {args.neighbors} neighbours, "
           f"rolling 1 vector per {args.roll_every} queries, "
           f"stop at {args.duration}s" + (f" or {args.queries} queries"
@@ -370,6 +384,8 @@ def main() -> None:
           f"({args.roll_every} queries each)")
     print(f"transactions    {stats.tx_opens} opened across {args.sessions} sessions")
     print(f"per session     {stats.per_session}")
+    print(f"endpoints       {len(endpoints)} used, "
+          f"{args.sessions // len(endpoints)}+ sessions each")
     if stats.errors:
         print(f"errors          {stats.errors}")
     for err in state.get("sampler_errors", [])[:3]:

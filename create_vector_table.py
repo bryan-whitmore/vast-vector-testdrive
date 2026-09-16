@@ -41,6 +41,9 @@ Endpoint, credentials, and target namespace all come from the environment, so
 nothing site-specific lives in this file:
 
     VASTDB_ENDPOINT     http(s) URL of the VAST Query Engine endpoint
+    VASTDB_ENDPOINTS    optional comma-separated CNode VIPs, for spreading
+                        sessions across nodes (see --endpoints on the other
+                        scripts); VASTDB_ENDPOINT is used when unset
     VASTDB_ACCESS_KEY   access key for an identity with database permissions
     VASTDB_SECRET_KEY   matching secret key
     VASTDB_BUCKET       database (view/bucket) holding the schema
@@ -137,10 +140,28 @@ def predicate_table(dims: int) -> ibis.Table:
     return ibis.table(ibis.Schema.from_pyarrow(build_schema(dims)), name=TABLE_NAME)
 
 
-def connect(*, use_adbc: bool):
-    """Open a session. ADBC is only needed for vector_search / Query Engine SQL."""
+def endpoint_list(spec: str | None = None) -> list[str]:
+    """Resolve an endpoint list from a flag, then VASTDB_ENDPOINTS, then VASTDB_ENDPOINT.
+
+    A single DNS name may resolve to only one of a cluster's CNode VIPs, so
+    naming them explicitly is the only way to guarantee sessions spread across
+    all of them. Accepts a comma-separated list.
+    """
+    raw = spec or os.environ.get("VASTDB_ENDPOINTS") or _env("VASTDB_ENDPOINT")
+    endpoints = [item.strip() for item in raw.split(",") if item.strip()]
+    if not endpoints:
+        sys.exit("no endpoints resolved; set VASTDB_ENDPOINT or VASTDB_ENDPOINTS")
+    return endpoints
+
+
+def connect(*, use_adbc: bool, endpoint: str | None = None):
+    """Open a session. ADBC is only needed for vector_search / Query Engine SQL.
+
+    Pass `endpoint` to pin this session to a specific CNode; it defaults to
+    VASTDB_ENDPOINT.
+    """
     kwargs = {
-        "endpoint": _env("VASTDB_ENDPOINT"),
+        "endpoint": endpoint or _env("VASTDB_ENDPOINT"),
         "access": _env("VASTDB_ACCESS_KEY"),
         "secret": _env("VASTDB_SECRET_KEY"),
     }
