@@ -603,18 +603,24 @@ different strategy at hundreds of millions.
 | Flag | Default | Description |
 |---|---|---|
 | `--population` | `100` | Query vectors sampled from the table at startup. Larger populations spread load across more of the vector space. |
-| `--roll-every` | `100` | Replace one population vector every this many **queries** (not documents). Replacement is round-robin, so the population fully turns over. |
+| `--roll-every` | `100` | Replace one population vector every this many **queries** (not documents). Replacement is round-robin, so the population fully turns over. Rolls are served from the prefetched reserve, so a low value is fine as long as `--reserve` keeps up. |
 | `--neighbors` | `10` | Neighbours fetched per query — the `N` in N-nearest. |
 | `--sessions` | `6` | Parallel query sessions, each with its own connection and transaction — the `M` in M-parallel. |
 | `--duration` | `30.0` | Seconds to run. |
 | `--queries` | `0` | Stop after this many queries; `0` means run until `--duration`. |
 | `--endpoints` | `$VASTDB_ENDPOINTS`, else `$VASTDB_ENDPOINT` | Comma-separated CNode endpoints; sessions are pinned to them round-robin. Controls where sessions *start*, not where results stream from — `vector_search` result fetch is spread by the driver regardless. |
 | `--tx-refresh` | `500` | Recycle each session's transaction every this many queries. Bounds how stale a session's snapshot can get, since a transaction never sees rows inserted after it opened. `0` never recycles. |
+| `--reserve` | `64` | Query vectors prefetched for rolling. Sampling by id predicate scans the table, so one fetch costs about the same for one vector as for a hundred — on a large table that is seconds either way. The reserve turns that cost into one scan per half reserve instead of one per roll. Raise it if the run reports rolls not applied. |
 | `--oversample` | `1.5` | Multiplier on random id draws, to absorb gaps in the id space from deletes. |
 | `--retries` | `3` | Retries per batch on a failed insert, with exponential backoff, and the session rebuilt each time. A long load will meet a transient network or DNS failure; losing the whole run to one blip is worse than waiting. |
 | `--progress` | `5.0` | Seconds between progress lines. |
 | `--seed` | none | Seeds sampling for a reproducible query sequence. |
 | `--bucket` `--schema` `--table` | environment | Target namespace. |
+
+The final report gives rolls applied against rolls requested. A shortfall of
+one or two is normal backlog at shutdown; a large one means sampling cannot keep
+up with `--roll-every`, and the fix is a bigger `--reserve` rather than a
+smaller table.
 
 The rolling population is a uniform sample of the table. Each roll draws one
 uniformly random id, and because the generator assigns clusters per row

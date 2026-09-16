@@ -54,6 +54,7 @@ DEFAULT_NEIGHBORS = 10
 DEFAULT_SESSIONS = 6
 DEFAULT_DURATION = 30.0
 DEFAULT_TX_REFRESH = 500
+DEFAULT_RESERVE = 64
 RESULT_COLUMNS = ["doc_bucket", "doc_path"]
 
 
@@ -135,7 +136,7 @@ def fetch_vectors(table, ids: list[int]) -> list[tuple[int, list[float]]]:
 def sampler_thread(
     *, pool: VectorPool, requests: queue.Queue, stop: threading.Event,
     id_lo: int, id_hi: int, population: int, ready: threading.Event,
-    oversample: float, state: dict, endpoint: str,
+    oversample: float, state: dict, endpoint: str, reserve_size: int,
 ) -> None:
     """Fill the population, then service roll requests until stopped.
 
@@ -143,6 +144,13 @@ def sampler_thread(
     query session. Ids are drawn uniformly from the table's id domain and looked
     up with an isin predicate; gaps in the domain just return fewer rows, so the
     draw is oversampled and trimmed.
+
+    Rolls are served from a prefetched reserve rather than fetched on demand.
+    An id predicate scans, so one fetch costs about the same whether it asks for
+    one vector or a hundred -- on a large table that is seconds either way.
+    Fetching per roll would cap the roll rate at one per scan and leave most
+    requests unserved; batching into a reserve makes each roll immediate and
+    amortizes the scan across the whole batch.
     """
     session = cvt.connect(use_adbc=False, endpoint=endpoint)
 
@@ -162,22 +170,52 @@ def sampler_thread(
 
     try:
         began = time.monotonic()
-        initial = sample_n(population)
+        # Draw the population and the initial reserve together: the fetch cost
+        # is dominated by the scan, so asking for the reserve as well is nearly
+        # free and means rolls are served immediately from the first request
+        # instead of waiting on a scan.
+        initial = sample_n(population + reserve_size)
         while len(initial) < population and not stop.is_set():
             initial += sample_n(population - len(initial))
         pool.fill(initial[:population])
         state["fill_seconds"] = time.monotonic() - began
         ready.set()
 
+        reserve: list[tuple[int, list[float]]] = initial[population:]
         while not stop.is_set():
+            # Collect one request, then everything else already queued, so a
+            # burst is served from a single fetch.
             try:
                 requests.get(timeout=0.25)
+                pending = 1
             except queue.Empty:
-                continue
+                pending = 0
+            while True:
+                try:
+                    requests.get_nowait()
+                    pending += 1
+                except queue.Empty:
+                    break
+
             try:
-                fresh = sample_n(1)
-                if fresh:
-                    pool.roll(fresh[0])
+                # Refill while idle, but only once the reserve is half spent and
+                # then all the way back to full. Topping up the deficit every
+                # time would spend a whole scan to gain a single vector and keep
+                # the sampler permanently busy; this spends one scan per half
+                # reserve instead.
+                low_water = max(1, reserve_size // 2)
+                if not pending and len(reserve) < low_water:
+                    reserve.extend(sample_n(reserve_size - len(reserve)))
+                    continue
+
+                while pending and not stop.is_set():
+                    if not reserve:
+                        reserve.extend(sample_n(max(pending, reserve_size)))
+                        if not reserve:
+                            break  # nothing came back; do not spin on it
+                    pool.roll(reserve.pop())
+                    pending -= 1
+                    state["rolls_done"] = state.get("rolls_done", 0) + 1
             except Exception as exc:  # keep the load running; count and move on
                 state.setdefault("sampler_errors", []).append(repr(exc))
     except Exception as exc:
@@ -253,6 +291,10 @@ def main() -> None:
                         help="comma-separated CNode endpoints; sessions are "
                              "pinned to them round-robin (default: "
                              "$VASTDB_ENDPOINTS, else $VASTDB_ENDPOINT)")
+    parser.add_argument("--reserve", type=int, default=DEFAULT_RESERVE,
+                        help="query vectors prefetched for rolling, so a roll "
+                             "does not wait on a scan "
+                             f"(default {DEFAULT_RESERVE})")
     parser.add_argument("--oversample", type=float, default=1.5,
                         help="id draw multiplier to cover gaps (default 1.5)")
     parser.add_argument("--progress", type=float, default=5.0,
@@ -316,7 +358,8 @@ def main() -> None:
     sampler = threading.Thread(target=sampler_thread, kwargs=dict(
         pool=pool, requests=requests, stop=stop, id_lo=id_lo, id_hi=id_hi,
         population=args.population, ready=ready, oversample=args.oversample,
-        state=state, endpoint=endpoints[0]), name="sampler", daemon=True)
+        state=state, endpoint=endpoints[0], reserve_size=max(1, args.reserve)),
+        name="sampler", daemon=True)
     sampler.start()
 
     print(f"sampling {args.population} starting vectors in the background...")
@@ -380,8 +423,14 @@ def main() -> None:
           f"(search + pool draw)")
     print(f"mode            vector_search metric={index_info.get('metric')} "
           f"sql_distance_function={index_info.get('sql_fn')}")
-    print(f"population      {len(pool)} vectors, {pool.swaps} rolled "
-          f"({args.roll_every} queries each)")
+    requested = done // args.roll_every
+    print(f"population      {len(pool)} vectors, {pool.swaps} rolled of "
+          f"{requested} requested (1 per {args.roll_every} queries)")
+    if pool.swaps < requested:
+        print(f"                {requested - pool.swaps} roll(s) not applied "
+              f"before the run ended. A few is normal backlog at shutdown; "
+              f"many means sampling cannot keep up, so raise --reserve or "
+              f"--roll-every.")
     print(f"transactions    {stats.tx_opens} opened across {args.sessions} sessions")
     print(f"per session     {stats.per_session}")
     print(f"endpoints       {len(endpoints)} used, "
