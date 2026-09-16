@@ -196,7 +196,9 @@ knee on your own cluster rather than assuming a number. Sustained runs also
 develop a longer tail than short ones, so read p99 from a run long enough to
 mean something.
 
-`Ctrl-C` stops cleanly and still prints the full report.
+`Ctrl-C` stops cleanly and still prints the full report. The generator behaves
+the same way: one interrupt lets in-flight batches finish, then reports what
+landed and how to add the rest.
 
 ## Scaling across client cores and CNodes
 
@@ -448,6 +450,16 @@ Run that through the Query Engine — aggregates there are cheap, whereas counti
 by reading the id column over RPC is not. Note that `count(distinct ...)` is not
 currently supported.
 
+`--rows` is **how many rows to add, not a target total**. Re-running a partial
+load with the original figure loads that many rows again rather than topping up
+to it. On failure or interrupt the generator prints the remaining count and a
+ready-made command, so prefer that over reconstructing the numbers by hand.
+
+Batches also complete out of order, so a partial multi-worker load leaves **gaps
+in the id space that a resume will not refill** — it appends after the current
+highest id. The rows are still valid and the scripts tolerate gaps, but if the
+table must be contiguous, drop it and reload.
+
 Nothing enforces id uniqueness, so **re-running a failed shard appends
 duplicates instead of replacing them**. To recover, count what actually landed
 in that shard's range and run only the remainder:
@@ -566,6 +578,7 @@ Module constants worth knowing:
 | `--version` | `v1` | Value for the `version` column. |
 | `--doc-bucket` | `--bucket` | Value for the `doc_bucket` column, if your documents live somewhere other than the database bucket. |
 | `--create` | off | Create the table if absent, using the same contract as `create_vector_table.py`. Without it, a missing table is an error. |
+| `--retries` | `3` | Retries per batch on a failed insert, with exponential backoff, and the session rebuilt each time. A long load will meet a transient network or DNS failure; losing the whole run to one blip is worse than waiting. |
 | `--progress` | `5.0` | Seconds between progress lines. Fixed wall-clock cadence, so it does not stretch as `--rows` grows; `0` prints only the final summary. |
 | `--verify` | off | After loading, search with a stored vector and report how many neighbours share its cluster. |
 | `--bucket` `--schema` `--table` | environment | Target namespace. |
@@ -592,6 +605,7 @@ different strategy at hundreds of millions.
 | `--endpoints` | `$VASTDB_ENDPOINTS`, else `$VASTDB_ENDPOINT` | Comma-separated CNode endpoints; sessions are pinned to them round-robin. Controls where sessions *start*, not where results stream from — `vector_search` result fetch is spread by the driver regardless. |
 | `--tx-refresh` | `500` | Recycle each session's transaction every this many queries. Bounds how stale a session's snapshot can get, since a transaction never sees rows inserted after it opened. `0` never recycles. |
 | `--oversample` | `1.5` | Multiplier on random id draws, to absorb gaps in the id space from deletes. |
+| `--retries` | `3` | Retries per batch on a failed insert, with exponential backoff, and the session rebuilt each time. A long load will meet a transient network or DNS failure; losing the whole run to one blip is worse than waiting. |
 | `--progress` | `5.0` | Seconds between progress lines. |
 | `--seed` | none | Seeds sampling for a reproducible query sequence. |
 | `--bucket` `--schema` `--table` | environment | Target namespace. |

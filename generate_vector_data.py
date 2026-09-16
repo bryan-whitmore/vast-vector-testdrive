@@ -90,6 +90,7 @@ appends duplicates rather than replacing them.
 
 import argparse
 import datetime as dt
+import sys
 import queue
 import threading
 import time
@@ -108,6 +109,7 @@ DEFAULT_SIGMA = 0.35
 DEFAULT_TS_INTERVAL_US = 100_000
 DEFAULT_WORKERS = 1
 DEFAULT_PROGRESS = 5.0
+DEFAULT_RETRIES = 3
 DEFAULT_MODEL = "text-embedding-3-small"
 DEFAULT_VERSION = "v1"
 
@@ -219,25 +221,30 @@ def verify(session, dims: int, top_k: int = 10, probe_scan: int = 256) -> None:
 def insert_worker(
     *, worker: int, endpoint: str, jobs: queue.Queue, args, schema, centroids,
     ts_start, doc_bucket: str, progress: dict, lock: threading.Lock,
-    errors: list,
+    errors: list, stop: threading.Event,
 ) -> None:
-    """Build and insert batches until the job queue is empty.
+    """Build and insert batches until the queue is empty or stop is set.
 
     Building happens in the worker so that generation is parallel too; doing it
     in the main thread would serialize the CPU half of the work and leave the
     insert threads waiting on it.
-    """
-    try:
-        session = cvt.connect(use_adbc=False, endpoint=endpoint)
-        while True:
-            try:
-                start_id, count = jobs.get_nowait()
-            except queue.Empty:
-                return
 
-            # Seeded per batch, not per worker: the data is then a function of
-            # (--seed, start_id) alone and cannot vary with thread scheduling.
-            rng = np.random.default_rng([args.seed, start_id])
+    Each batch is retried with backoff before the worker gives up. A load large
+    enough to be worth parallelizing runs long enough to meet a transient DNS
+    or network failure, and losing the whole run to one blip near the end is
+    worse than waiting a few seconds.
+    """
+    session = None
+    while not stop.is_set():
+        try:
+            start_id, count = jobs.get_nowait()
+        except queue.Empty:
+            return
+
+        # Seeded per batch, not per worker: the data is then a function of
+        # (--seed, start_id) alone and cannot vary with thread scheduling.
+        rng = np.random.default_rng([args.seed, start_id])
+        try:
             batch = build_batch(
                 start_id=start_id, count=count, dims=args.dims,
                 centroids=centroids, sigma=args.sigma, ts_start=ts_start,
@@ -245,10 +252,49 @@ def insert_worker(
                 version=args.version, doc_bucket=doc_bucket, rng=rng,
                 schema=schema,
             )
-            with session.transaction() as tx:
-                tx.bucket(args.bucket).schema(args.schema).table(args.table).insert(batch)
-
+        except Exception as exc:          # a build failure will not fix itself
             with lock:
+                errors.append((worker, start_id, exc))
+            stop.set()
+            return
+
+        last_exc = None
+        for attempt in range(args.retries + 1):
+            if stop.is_set():
+                jobs.put((start_id, count))
+                return
+            try:
+                if session is None:
+                    session = cvt.connect(use_adbc=False, endpoint=endpoint)
+                with session.transaction() as tx:
+                    (tx.bucket(args.bucket).schema(args.schema)
+                       .table(args.table).insert(batch))
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                # Rebuild the session: after a network failure the old one may
+                # hold a dead connection.
+                session = None
+                if attempt < args.retries:
+                    delay = min(30.0, 2.0 ** attempt)
+                    with lock:
+                        print(f"  worker {worker} batch at id {start_id:,}: "
+                              f"{type(exc).__name__}, retry "
+                              f"{attempt + 1}/{args.retries} in {delay:.0f}s")
+                    if stop.wait(delay):
+                        jobs.put((start_id, count))
+                        return
+
+        if last_exc is not None:
+            # Put the batch back so the summary can count it as not loaded.
+            jobs.put((start_id, count))
+            with lock:
+                errors.append((worker, start_id, last_exc))
+            stop.set()
+            return
+
+        with lock:
                 progress["rows"] += count
                 progress["batches"] += 1
                 done, total = progress["rows"], progress["total"]
@@ -263,8 +309,6 @@ def insert_worker(
                     pct = done / total * 100
                     print(f"  inserted {done:,}/{total:,} rows ({pct:5.1f}%) "
                           f"{done / elapsed:,.0f} rows/s")
-    except Exception as exc:
-        errors.append((worker, exc))
 
 
 def main() -> None:
@@ -304,6 +348,9 @@ def main() -> None:
     parser.add_argument("--table", default=cvt.TABLE_NAME)
     parser.add_argument("--create", action="store_true",
                         help="create the table if it does not exist")
+    parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES,
+                        help="retries per batch on a failed insert, with "
+                             f"backoff (default {DEFAULT_RETRIES})")
     parser.add_argument("--progress", type=float, default=DEFAULT_PROGRESS,
                         help="seconds between progress lines; 0 prints only the "
                              f"final summary (default {DEFAULT_PROGRESS})")
@@ -317,6 +364,8 @@ def main() -> None:
         parser.error("--clusters must be positive")
     if args.workers <= 0:
         parser.error("--workers must be positive")
+    if args.retries < 0:
+        parser.error("--retries must not be negative")
     if args.progress < 0:
         parser.error("--progress must not be negative")
     if args.start_id is not None and args.start_id < 0:
@@ -419,27 +468,58 @@ def main() -> None:
     lock = threading.Lock()
     errors: list = []
 
+    stop = threading.Event()
+    # Daemon threads so an unhandled exit cannot leave the process hanging on a
+    # join; cooperative shutdown goes through the stop event.
     workers = [threading.Thread(target=insert_worker, kwargs=dict(
         worker=i, endpoint=endpoints[i % len(endpoints)], jobs=jobs, args=args,
         schema=schema, centroids=centroids, ts_start=ts_start,
-        doc_bucket=doc_bucket, progress=progress, lock=lock, errors=errors),
-        name=f"loader-{i}") for i in range(args.workers)]
+        doc_bucket=doc_bucket, progress=progress, lock=lock, errors=errors,
+        stop=stop), name=f"loader-{i}", daemon=True) for i in range(args.workers)]
 
     for worker in workers:
         worker.start()
-    for worker in workers:
-        worker.join()
 
-    if errors:
-        for worker, exc in errors[:5]:
-            print(f"worker {worker} failed: {type(exc).__name__}: {exc}")
-        raise SystemExit(f"{len(errors)} worker(s) failed; the table may be "
-                         "partially loaded -- re-run to resume from max(id)+1")
+    interrupted = False
+    try:
+        # Poll rather than a bare join(): a bare join blocks in C and swallows
+        # the first Ctrl-C, which then leaves non-daemon threads running.
+        while any(worker.is_alive() for worker in workers):
+            for worker in workers:
+                worker.join(timeout=0.2)
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\ninterrupted; letting in-flight batches finish...")
+        stop.set()
+        for worker in workers:
+            worker.join(timeout=60)
 
     inserted = progress["rows"]
     elapsed = time.monotonic() - progress["began"]
-    print(f"done: {inserted} rows in {elapsed:.1f}s "
-          f"({inserted / elapsed:,.0f} rows/s), ids {start_id}-{start_id + inserted - 1}")
+    print(f"loaded {inserted:,} of {args.rows:,} rows in {elapsed:.1f}s "
+          f"({inserted / elapsed:,.0f} rows/s)")
+
+    if not errors and not interrupted:
+        print(f"done: ids {start_id}-{start_id + inserted - 1}")
+        return
+
+    for worker, batch_start, exc in errors[:5]:
+        print(f"worker {worker} gave up on the batch at id {batch_start:,}: "
+              f"{type(exc).__name__}: {exc}")
+
+    remaining = args.rows - inserted
+    print(f"\n{remaining:,} rows were not loaded.")
+    print("Batches complete out of order, so the ids that did land may have "
+          "gaps that a resume will not refill.")
+    print("To add the missing rows, appended after the current highest id:")
+    print(f"  {sys.argv[0]} --rows {remaining} --clusters {args.clusters} "
+          f"--dims {args.dims} --seed {args.seed} "
+          + (f"--ts-start {args.ts_start} " if args.ts_start else "")
+          + "...")
+    print("Note --rows is how many rows to add, not a target total; passing the "
+          "original figure again would load that many more.")
+    print("If the table must be gap-free, drop it and reload instead.")
+    raise SystemExit(1 if errors else 130)
     print(f"ts range {ts_start + dt.timedelta(microseconds=start_id * args.ts_interval_us)} "
           f"to {ts_start + dt.timedelta(microseconds=(start_id + inserted - 1) * args.ts_interval_us)}")
 
