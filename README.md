@@ -207,11 +207,10 @@ each. `--workers N` runs concurrent build-and-insert threads so the two phases
 overlap. NumPy releases the GIL during the large array operations, so threads
 get real parallelism on vector generation rather than just on I/O.
 
-Set it to roughly your core count (less on a VM). Beyond the point where
-inserts outrun generation more workers stop helping, and past the knee they
-actively hurt as CPU and memory bandwidth saturate. That knee is not a GIL
-limit — see [What to expect](#what-to-expect-in-relative-terms) for the
-measurements.
+Set it to roughly your core count (less on a VM). Past the point where inserts
+outrun generation, more workers stop helping and then start hurting as CPU and
+memory bandwidth saturate. See
+[What to expect](#what-to-expect-in-relative-terms) for where that knee falls.
 
 ### `--endpoints` (both generator and query script)
 
@@ -414,8 +413,8 @@ On the development cluster a single client sustained roughly 20k rows/s at 2048
 dimensions with six workers, which puts a billion rows near 14 hours on one
 machine and under two hours across eight — **provided the VAST cluster absorbs
 the aggregate**. It will not scale indefinitely: a single client already sat at
-the write path's limit, not its own, so adding machines runs into a cluster
-ceiling this project has not measured. Ramp up, watch the per-shard rates, and
+the write path's limit, not its own, so adding machines runs into an unmeasured
+cluster ceiling. Ramp up, watch the per-shard rates, and
 stop adding clients when the per-client rate starts dropping.
 
 Two other numbers to size before starting:
@@ -474,26 +473,19 @@ Three things to take from that:
 - **Concurrency is the big win.** Going from serial to a handful of workers is
   worth more than 3x, because it stops the CPU and the network taking turns.
 - **There is a knee, and past it you go backwards.** Twelve workers were
-  *slower* than six on this client. This is **not** a GIL problem: profiling
-  puts ~94% of batch-build time in NumPy array math, which releases the GIL,
-  and only ~6% in per-row string and timestamp construction. Measured in
-  isolation, batch building scales to about 4.4x on six threads and then
-  declines — the same knee — which points at CPU and memory bandwidth, not lock
-  contention.
+  *slower* than six on this client. The limit is CPU and memory bandwidth, not
+  the GIL: ~94% of batch-build time is NumPy array math, which releases the
+  GIL, and batch building measured on its own scales to about 4.4x on six
+  threads before declining at the same knee.
 - **Endpoints did nothing measurable here**, and were marginally negative within
   noise. That is the expected result for a client that cannot saturate a single
-  CNode: spreading work across nodes only helps once one node is the limit. An
-  earlier measurement of ours seemed to show a ~25% gain from pinning, which
-  vanished once warmup was discarded and the test order alternated — a good
-  reminder to be suspicious of a single favourable run.
+  CNode: spreading work across nodes only helps once one node is the limit.
 
-Build is not the constraint. On this client, six threads generate roughly four
-times more rows per second than the insert path accepts, so generation sits well
-off the critical path and the ceiling is the write path plus the cluster. That
-also means **multiprocessing would not help here** — processes exist to escape
-the GIL, and the GIL is not what is limiting this. Worth re-measuring before
-reaching for it on different hardware; the argument is evidential, not
-architectural.
+Build is not the constraint. Six threads generated roughly four times more rows
+per second than the insert path accepted, so generation sits off the critical
+path and the ceiling is the write path plus the cluster. **Multiprocessing does
+not help at these rates** — it buys parallel generation you cannot use. Confirm
+the same holds on a faster client before reaching for it.
 
 So why have `--endpoints` at all? Because the knee moves. A faster client, more
 cores, multiple loader processes, or a cluster with more CNodes all shift the
