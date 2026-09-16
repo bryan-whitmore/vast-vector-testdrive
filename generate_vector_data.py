@@ -16,6 +16,23 @@ Column values
     vec         unit-norm vector drawn around one of --clusters centroids,
                 with jitter of relative norm --sigma
 
+Choosing --clusters
+-------------------
+--clusters is independent of --rows and depends only on --seed, so adding rows
+raises density, not diversity. Rows-per-cluster decides whether the top-k has
+any ranking signal: in high dimensions a large cluster is a mass of near-ties,
+and at ~156k rows per cluster a 500x increase in rank moved cosine distance by
+under 0.006. Fine for load generation, useless for recall measurement. Pick
+clusters from the row count instead of leaving the default, and note that
+lowering --sigma makes within-cluster ties worse rather than better.
+
+Re-running with a different --seed on the same table works, but cluster labels
+in doc_path are per-run indices, so the same label from two seeds means two
+unrelated regions of space and --verify's cluster check stops being meaningful.
+Raising --clusters in one run is the better tool; the centroid array is shared
+across worker threads, so even tens of thousands of centroids cost a few hundred
+megabytes once.
+
 Why clustered vectors
 ---------------------
 Uniform random vectors in 2048 dimensions are all very nearly orthogonal, so

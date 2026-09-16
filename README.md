@@ -265,6 +265,60 @@ route to **all** of them. If one VIP is unreachable, queries can hang or fail on
 result fetch while DNS, authentication, and transaction setup all look perfectly
 healthy.
 
+### Choosing `--clusters` for your row count
+
+`--clusters` is **independent of `--rows`**. It does not scale automatically,
+and the centroid layout depends only on `--seed`, so the same seed gives the
+same vector space whether you generate a thousand rows or ten million. Adding
+rows therefore increases *density*, never diversity.
+
+That matters, because rows-per-cluster determines whether nearest-neighbour
+results carry any ranking signal. In high dimensions, points scattered at radius
+`sigma` around a centroid are all at nearly the same distance from any other
+point in that shell, so a large cluster becomes a mass of near-ties. Measured on
+a 10M-row table at the default 64 clusters — about 156,000 rows per cluster:
+
+| k | cosine distance at rank k |
+|---|---|
+| 10 | 0.0989 |
+| 100 | 0.1007 |
+| 1,000 | 0.1028 |
+| 5,000 | 0.1046 |
+
+A 500x increase in rank moves the distance by less than 0.006. The "10 nearest
+neighbours" are an arbitrary pick from thousands of distance-equivalent rows.
+Raising the cluster count on the same row count restores real separation — at
+roughly 2 rows per cluster the top-10 spanned 0 to 0.92 instead of a 0.006 band.
+
+For load generation this does not matter: throughput and latency do not care
+whether the top-k is well ordered. For **recall or ANN-versus-exact comparison
+it matters a great deal** — recall@10 against near-ties measures tie-breaking,
+not retrieval quality, and an index can return ten distance-equivalent rows and
+still score as "wrong".
+
+So pick clusters from the row count and the neighbourhood size you want:
+
+```bash
+# ~300 rows per cluster at 10M rows: meaningful top-10 ranking
+python generate_vector_data.py --rows 10000000 --clusters 32000 --workers 6
+```
+
+Two things worth knowing:
+
+- **Lowering `--sigma` does not fix this.** Tighter shells make within-cluster
+  distances *more* tied, not less. Cluster count is the lever.
+- **Large cluster counts are cheap and need only one run.** Workers are threads
+  in one process, so the centroid array is shared rather than duplicated per
+  worker: 32,000 centroids at 2048 dimensions is ~262 MB once, built in about a
+  second, with no measurable effect on throughput.
+
+Re-running with a **different `--seed`** on the same table also works — it
+resumes at `max(id)+1` and generates against a fresh centroid layout — but it is
+usually the wrong tool. Cluster labels in `doc_path` are per-run indices, so
+`c28` from one seed and `c28` from another are entirely different regions of
+space. That makes the labels ambiguous and `--verify`'s cluster check
+meaningless on the mixed table. Prefer raising `--clusters` in a single run.
+
 ### What to expect, in relative terms
 
 Measured on one development cluster: a 16-core client, three CNode VIPs, 100k
@@ -286,17 +340,26 @@ Three things to take from that:
 - **Concurrency is the big win.** Going from serial to a handful of workers is
   worth more than 3x, because it stops the CPU and the network taking turns.
 - **There is a knee, and past it you go backwards.** Twelve workers were
-  *slower* than six on this client. Batch building is partly GIL-bound Python —
-  NumPy releases the GIL for array math, but per-row string and timestamp
-  construction does not — so adding threads past the knee buys contention
-  instead of parallelism. Going faster than the knee needs processes, not more
-  threads.
+  *slower* than six on this client. This is **not** a GIL problem: profiling
+  puts ~94% of batch-build time in NumPy array math, which releases the GIL,
+  and only ~6% in per-row string and timestamp construction. Measured in
+  isolation, batch building scales to about 4.4x on six threads and then
+  declines — the same knee — which points at CPU and memory bandwidth, not lock
+  contention.
 - **Endpoints did nothing measurable here**, and were marginally negative within
   noise. That is the expected result for a client that cannot saturate a single
   CNode: spreading work across nodes only helps once one node is the limit. An
   earlier measurement of ours seemed to show a ~25% gain from pinning, which
   vanished once warmup was discarded and the test order alternated — a good
   reminder to be suspicious of a single favourable run.
+
+Build is not the constraint. On this client, six threads generate roughly four
+times more rows per second than the insert path accepts, so generation sits well
+off the critical path and the ceiling is the write path plus the cluster. That
+also means **multiprocessing would not help here** — processes exist to escape
+the GIL, and the GIL is not what is limiting this. Worth re-measuring before
+reaching for it on different hardware; the argument is evidential, not
+architectural.
 
 So why have `--endpoints` at all? Because the knee moves. A faster client, more
 cores, multiple loader processes, or a cluster with more CNodes all shift the
@@ -358,7 +421,7 @@ Module constants worth knowing:
 | `--workers` | `1` | Concurrent build-and-insert threads. Match to client cores. See [Scaling](#scaling-across-client-cores-and-cnodes). |
 | `--endpoints` | `$VASTDB_ENDPOINTS`, else `$VASTDB_ENDPOINT` | Comma-separated CNode endpoints; workers are pinned to them round-robin. Without this, every worker hits one CNode. |
 | `--dims` | `2048` | Expected vector dimensions. Checked against the table and fatal on mismatch. |
-| `--clusters` | `64` | Number of centroids. More clusters means smaller, tighter neighbourhoods. |
+| `--clusters` | `64` | Number of centroids. **Not** derived from `--rows`; pick it so rows-per-cluster suits the neighbourhood size you need. See [Choosing --clusters](#choosing---clusters-for-your-row-count). |
 | `--sigma` | `0.35` | Jitter norm relative to the unit centroid, scaled by `1/sqrt(dims)` so it means the same thing at any dimensionality. Higher is more diffuse; push it high enough and cluster structure disappears. |
 | `--seed` | `0` | Seeds the centroid layout, so the same seed gives the same vector space. |
 | `--ts-interval-us` | `100000` | Microseconds between consecutive rows' `ts` values. |
