@@ -143,9 +143,9 @@ python generate_vector_data.py --rows 10000 --batch-size 1000 --verify
 
 ```
 index: column=vec metric=cosine sql_distance_function=array_cosine_distance
-generating 10000 rows from id=0 in batches of 1000: dims=2048 clusters=64 sigma=0.35
-  inserted 1000/10000 rows (...)
-  ...
+generating 10000 rows from id=0 in 10 batches of 1000: dims=2048 clusters=64 sigma=0.35
+1 worker(s) across 1 endpoint(s): http://vast-endpoint.example.com
+  inserted 10,000/10,000 rows (100.0%) ... rows/s
 done: 10000 rows in ...s, ids 0-9999
 verify: probe docs/c54/000000.txt (cluster c54)
   top-10 sharing the probe's cluster: 10/10
@@ -566,6 +566,7 @@ Module constants worth knowing:
 | `--version` | `v1` | Value for the `version` column. |
 | `--doc-bucket` | `--bucket` | Value for the `doc_bucket` column, if your documents live somewhere other than the database bucket. |
 | `--create` | off | Create the table if absent, using the same contract as `create_vector_table.py`. Without it, a missing table is an error. |
+| `--progress` | `5.0` | Seconds between progress lines. Fixed wall-clock cadence, so it does not stretch as `--rows` grows; `0` prints only the final summary. |
 | `--verify` | off | After loading, search with a stored vector and report how many neighbours share its cluster. |
 | `--bucket` `--schema` `--table` | environment | Target namespace. |
 

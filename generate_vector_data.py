@@ -107,6 +107,7 @@ DEFAULT_CLUSTERS = 64
 DEFAULT_SIGMA = 0.35
 DEFAULT_TS_INTERVAL_US = 100_000
 DEFAULT_WORKERS = 1
+DEFAULT_PROGRESS = 5.0
 DEFAULT_MODEL = "text-embedding-3-small"
 DEFAULT_VERSION = "v1"
 
@@ -251,10 +252,17 @@ def insert_worker(
                 progress["rows"] += count
                 progress["batches"] += 1
                 done, total = progress["rows"], progress["total"]
-                elapsed = time.monotonic() - progress["began"]
-                if (progress["batches"] % progress["every"] == 0) or done == total:
-                    print(f"  inserted {done}/{total} rows "
-                          f"({done / elapsed:,.0f} rows/s)")
+                now = time.monotonic()
+                elapsed = now - progress["began"]
+                # Report on a wall-clock interval rather than a batch count, so
+                # the cadence does not stretch as --rows grows.
+                due = progress["interval"] > 0 and (
+                    now - progress["last"] >= progress["interval"])
+                if due or done == total:
+                    progress["last"] = now
+                    pct = done / total * 100
+                    print(f"  inserted {done:,}/{total:,} rows ({pct:5.1f}%) "
+                          f"{done / elapsed:,.0f} rows/s")
     except Exception as exc:
         errors.append((worker, exc))
 
@@ -296,6 +304,9 @@ def main() -> None:
     parser.add_argument("--table", default=cvt.TABLE_NAME)
     parser.add_argument("--create", action="store_true",
                         help="create the table if it does not exist")
+    parser.add_argument("--progress", type=float, default=DEFAULT_PROGRESS,
+                        help="seconds between progress lines; 0 prints only the "
+                             f"final summary (default {DEFAULT_PROGRESS})")
     parser.add_argument("--verify", action="store_true",
                         help="after loading, search with a stored vector")
     args = parser.parse_args()
@@ -306,6 +317,8 @@ def main() -> None:
         parser.error("--clusters must be positive")
     if args.workers <= 0:
         parser.error("--workers must be positive")
+    if args.progress < 0:
+        parser.error("--progress must not be negative")
     if args.start_id is not None and args.start_id < 0:
         parser.error("--start-id must not be negative")
     if args.start_id is not None and not args.ts_start:
@@ -400,9 +413,9 @@ def main() -> None:
         print(f"NOTE: {args.workers} workers over {len(endpoints)} endpoints does "
               "not divide evenly, so some CNodes take more load than others")
 
+    began = time.monotonic()
     progress = {"rows": 0, "batches": 0, "total": args.rows,
-                "began": time.monotonic(),
-                "every": max(1, total_batches // 10)}
+                "began": began, "last": began, "interval": args.progress}
     lock = threading.Lock()
     errors: list = []
 
