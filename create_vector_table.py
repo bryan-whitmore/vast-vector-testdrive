@@ -147,10 +147,23 @@ def endpoint_list(spec: str | None = None) -> list[str]:
     naming them explicitly is the only way to guarantee sessions spread across
     all of them. Accepts a comma-separated list.
     """
+    # An explicitly passed but empty value is almost always an unset shell
+    # variable, as in --endpoints "$VASTDB_ENDPOINTS". Falling back silently
+    # would leave every session on one endpoint while the caller believes they
+    # are spread across the cluster, so fail instead.
+    if spec is not None and not spec.strip():
+        sys.exit("--endpoints was given but is empty -- did a shell variable "
+                 "fail to expand? Set VASTDB_ENDPOINTS, or pass the endpoints "
+                 "directly, or omit the flag to use VASTDB_ENDPOINT.")
+
     raw = spec or os.environ.get("VASTDB_ENDPOINTS") or _env("VASTDB_ENDPOINT")
     endpoints = [item.strip() for item in raw.split(",") if item.strip()]
     if not endpoints:
         sys.exit("no endpoints resolved; set VASTDB_ENDPOINT or VASTDB_ENDPOINTS")
+
+    bad = [e for e in endpoints if not e.startswith(("http://", "https://"))]
+    if bad:
+        sys.exit(f"endpoints must start with http:// or https://: {bad}")
     return endpoints
 
 

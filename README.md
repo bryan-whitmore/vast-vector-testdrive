@@ -242,6 +242,12 @@ python query_vector_rolling.py --sessions 6 --endpoints "$VASTDB_ENDPOINTS"
 Prefer a worker or session count that is a multiple of the endpoint count, so
 the round-robin comes out even; the generator warns when it does not.
 
+Both scripts print the endpoints they resolved on startup — check that line
+rather than assuming. Passing `--endpoints "$VASTDB_ENDPOINTS"` from a shell
+where that variable is unset is an error rather than a silent fall back to
+`VASTDB_ENDPOINT`, since the alternative is every session landing on one node
+while you believe they are spread across the cluster.
+
 The read path is different, and worth understanding before you tune it.
 `vector_search` takes no endpoint configuration at all — the Query Engine
 returns its own result-fetch address set and the ADBC driver connects to those
