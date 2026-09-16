@@ -109,23 +109,6 @@ $EDITOR .env
 source .env
 ```
 
-Keep real keys out of your shell history and out of version control. `.env` is
-gitignored; your platform's secret manager is better still.
-
-The `export` keyword in `.env` is not decoration. Without it, `source .env`
-creates shell variables that child processes never inherit, and the scripts
-report the values as missing:
-
-```bash
-VASTDB_BUCKET is not set; see the Configuration section in this file's docstring
-```
-
-If you keep a `.env` without `export` lines, load it with `set -a; source .env;
-set +a` instead. Either way, the endpoint each script prints on startup is the
-one it is really using — check it against what you intended, since an exported
-variable left over from another shell session will quietly win over an
-unexported one.
-
 ## Example run
 
 ### 1. Create the table
@@ -224,9 +207,11 @@ each. `--workers N` runs concurrent build-and-insert threads so the two phases
 overlap. NumPy releases the GIL during the large array operations, so threads
 get real parallelism on vector generation rather than just on I/O.
 
-Set it to roughly your core count. Beyond the point where inserts outrun
-generation, more workers stop helping, because generation is CPU-bound Python
-and eventually needs processes rather than threads to go faster.
+Set it to roughly your core count (less on a VM). Beyond the point where
+inserts outrun generation more workers stop helping, and past the knee they
+actively hurt as CPU and memory bandwidth saturate. That knee is not a GIL
+limit — see [What to expect](#what-to-expect-in-relative-terms) for the
+measurements.
 
 ### `--endpoints` (both generator and query script)
 
@@ -360,7 +345,7 @@ meaningless on the mixed table. Prefer raising `--clusters` in a single run.
 
 ### Sharding a load across several client machines
 
-One client saturates well before the cluster does, so large loads are worth
+One client saturates well before the VAST cluster does, so large loads are worth
 splitting. The generator has no locking — concurrent runs would each resume from
 the same `max(id)+1` and allocate overlapping ids — so each machine is given a
 disjoint id range with `--start-id` instead. That also skips the resume query,
@@ -379,8 +364,8 @@ python generate_vector_data.py \
   --workers 6 --endpoints "$VASTDB_ENDPOINTS"
 ```
 
-These must be **identical on every shard**, or the shards will not describe one
-dataset:
+The following must be **identical on every shard**, or the shards will not
+describe one dataset:
 
 | Flag | Why |
 |---|---|
@@ -427,11 +412,11 @@ seconds ≈ total_rows / (per_client_rate × clients)
 
 On the development cluster a single client sustained roughly 20k rows/s at 2048
 dimensions with six workers, which puts a billion rows near 14 hours on one
-machine and under two hours across eight — **provided the cluster absorbs the
-aggregate**. It will not scale indefinitely: a single client already sat at the
-write path's limit, not its own, so adding machines runs into a cluster ceiling
-this project has not measured. Ramp up, watch the per-shard rates, and stop
-adding clients when the per-client rate starts dropping.
+machine and under two hours across eight — **provided the VAST cluster absorbs
+the aggregate**. It will not scale indefinitely: a single client already sat at
+the write path's limit, not its own, so adding machines runs into a cluster
+ceiling this project has not measured. Ramp up, watch the per-shard rates, and
+stop adding clients when the per-client rate starts dropping.
 
 Two other numbers to size before starting:
 
