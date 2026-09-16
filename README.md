@@ -296,12 +296,51 @@ it matters a great deal** — recall@10 against near-ties measures tie-breaking,
 not retrieval quality, and an index can return ten distance-equivalent rows and
 still score as "wrong".
 
-So pick clusters from the row count and the neighbourhood size you want:
+#### Suggested centroid counts
+
+Targeting roughly 1,000 rows per cluster. That keeps each cluster large enough
+to supply a full top-k neighbourhood many times over — so `--verify` stays
+meaningful — while bounding the candidate mass any single query has to
+discriminate within. Array sizes and build times are measured at 2048
+dimensions; the array is built once and shared across worker threads.
+
+| Rows | `--clusters` | Rows/cluster | Centroid array | One-time build |
+|---|---|---|---|---|
+| 1M | `1000` | 1,000 | 8 MB | instant |
+| 10M | `10000` | 1,000 | 82 MB | under a second |
+| 100M | `100000` | 1,000 | 820 MB | a few seconds |
+| 1B | `1000000` | 1,000 | 8.2 GB | around a minute |
 
 ```bash
-# ~300 rows per cluster at 10M rows: meaningful top-10 ranking
-python generate_vector_data.py --rows 10000000 --clusters 32000 --workers 6
+python generate_vector_data.py --rows 10000000 --clusters 10000 --workers 6
 ```
+
+Adjust from there rather than treating it as fixed:
+
+- **Halve the clusters** if you want bigger, denser neighbourhoods, or if the
+  array size is awkward. Nothing breaks at 10,000 rows per cluster; the top-k
+  just comes from a larger tied pool.
+- **Raise them toward `--neighbors`** if you specifically want *graded*
+  distances in the top-k. Once rows-per-cluster approaches k, the top-k starts
+  straddling the cluster boundary and the distance distribution widens
+  dramatically — at roughly 2 rows per cluster the top-10 spanned 0 to 0.92
+  instead of a 0.006 band. That is cross-cluster separation rather than
+  within-cluster ranking, but it is what produces a wide spread.
+- **At 1B rows, check the client first.** An 8.2 GB shared array is fine on a
+  large host and impossible on a small one. If it does not fit, either raise
+  rows-per-cluster or derive centroids per batch instead of materializing them —
+  deriving on demand from `(seed, cluster_id)` costs roughly double the build
+  time, which this generator can absorb because generation already runs well
+  ahead of the insert path.
+
+Note what the cluster count does **not** fix. Within a single cluster the
+spread between the nearest and the tenth-nearest neighbour measures about 2%
+regardless of whether the cluster holds 30 rows or 100,000 — that tie-ness is
+intrinsic to a Gaussian shell in high dimensions, not a function of density. The
+cluster count controls how much of the table falls into any one shell, and
+whether the top-k is drawn from inside a shell or across shells. It does not
+make within-shell ranking well separated, so recall measured on this data will
+always be somewhat tie-dominated.
 
 Two things worth knowing:
 
