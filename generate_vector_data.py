@@ -218,6 +218,27 @@ def verify(session, dims: int, top_k: int = 10, probe_scan: int = 256) -> None:
         print("  WARNING: the probe did not retrieve itself at distance ~0")
 
 
+def report_shortfall(errors: list, inserted: int, args) -> None:
+    """Report an incomplete load and exit non-zero. Never returns."""
+    for worker, batch_start, exc in errors[:5]:
+        print(f"worker {worker} gave up on the batch at id {batch_start:,}: "
+              f"{type(exc).__name__}: {exc}")
+
+    remaining = args.rows - inserted
+    print(f"\n{remaining:,} rows were not loaded.")
+    print("Batches complete out of order, so the ids that did land may have "
+          "gaps that a resume will not refill.")
+    print("To add the missing rows, appended after the current highest id:")
+    print(f"  {sys.argv[0]} --rows {remaining} --clusters {args.clusters} "
+          f"--dims {args.dims} --seed {args.seed} "
+          + (f"--ts-start {args.ts_start} " if args.ts_start else "")
+          + "...")
+    print("Note --rows is how many rows to add, not a target total; passing the "
+          "original figure again would load that many more.")
+    print("If the table must be gap-free, drop it and reload instead.")
+    raise SystemExit(1 if errors else 130)
+
+
 def insert_worker(
     *, worker: int, endpoint: str, jobs: queue.Queue, args, schema, centroids,
     ts_start, doc_bucket: str, progress: dict, lock: threading.Lock,
@@ -499,27 +520,10 @@ def main() -> None:
     print(f"loaded {inserted:,} of {args.rows:,} rows in {elapsed:.1f}s "
           f"({inserted / elapsed:,.0f} rows/s)")
 
-    if not errors and not interrupted:
-        print(f"done: ids {start_id}-{start_id + inserted - 1}")
-        return
+    if errors or interrupted:
+        report_shortfall(errors, inserted, args)
 
-    for worker, batch_start, exc in errors[:5]:
-        print(f"worker {worker} gave up on the batch at id {batch_start:,}: "
-              f"{type(exc).__name__}: {exc}")
-
-    remaining = args.rows - inserted
-    print(f"\n{remaining:,} rows were not loaded.")
-    print("Batches complete out of order, so the ids that did land may have "
-          "gaps that a resume will not refill.")
-    print("To add the missing rows, appended after the current highest id:")
-    print(f"  {sys.argv[0]} --rows {remaining} --clusters {args.clusters} "
-          f"--dims {args.dims} --seed {args.seed} "
-          + (f"--ts-start {args.ts_start} " if args.ts_start else "")
-          + "...")
-    print("Note --rows is how many rows to add, not a target total; passing the "
-          "original figure again would load that many more.")
-    print("If the table must be gap-free, drop it and reload instead.")
-    raise SystemExit(1 if errors else 130)
+    print(f"done: ids {start_id}-{start_id + inserted - 1}")
     print(f"ts range {ts_start + dt.timedelta(microseconds=start_id * args.ts_interval_us)} "
           f"to {ts_start + dt.timedelta(microseconds=(start_id + inserted - 1) * args.ts_interval_us)}")
 
