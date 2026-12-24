@@ -699,6 +699,42 @@ time mixed into either figure. The `mode` line names the metric and SQL distance
 function the cluster actually used, so an indexed search is never confused with
 something else.
 
+## Repository checks
+
+Three checks gate every pull request: the unit tests, CodeQL for Python, and a
+leak check.
+
+`tools/leak_check.py` scans every tracked file for the shape of a leak:
+private key blocks, access key ids, credentials assigned a literal value or
+embedded in a URL, server backtrace frames, internal source paths, and
+internal hostnames. Run it the way CI does:
+
+```bash
+python tools/leak_check.py
+```
+
+Its committed patterns are structural on purpose. They describe the shape of a
+leak and never the name of a cluster, bucket or network, because a list of
+real names would itself be a disclosure in a public repository. Site-specific
+names belong in a private file that is never committed, one
+`name<TAB>regex` per line:
+
+```bash
+python tools/leak_check.py --patterns ~/.config/leak-check-private.tsv
+```
+
+`LEAK_CHECK_PATTERNS` sets the same path from the environment. CI runs without
+it, so site names are caught locally and before a push rather than in the pull
+request. A pre-push hook is the place for it:
+
+```bash
+printf '#!/bin/sh\nexec python tools/leak_check.py --patterns ~/.config/leak-check-private.tsv\n' \
+  > .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+```
+
+The checker and its own tests are the only files it skips. Both must contain
+the patterns to work, so scanning them would report nothing but themselves.
+
 ## Notes and caveats
 
 - Vector index properties are create-time. Migration means a new table, a
