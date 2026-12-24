@@ -395,6 +395,10 @@ def main() -> None:
     parser.add_argument("--bucket", default=cvt.BUCKET_NAME)
     parser.add_argument("--schema", default=cvt.SCHEMA_NAME)
     parser.add_argument("--table", default=cvt.TABLE_NAME)
+    parser.add_argument("--allow-unindexed", action="store_true",
+                        help="with --create, accept a table with no vector "
+                             "index, as 5.4.x clusters produce; --verify then "
+                             "falls back to a brute-force scan")
     parser.add_argument("--create", action="store_true",
                         help="create the table if it does not exist")
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES,
@@ -440,7 +444,7 @@ def main() -> None:
     print(f"endpoints={len(endpoints)} target={target}")
 
     if args.create:
-        cvt.ensure_table(session, schema)
+        cvt.ensure_table(session, schema, args.allow_unindexed)
 
     # The table's real dimensions win over --dims; a mismatch is fatal because
     # the vector column is create-time schema and cannot be altered.
