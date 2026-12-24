@@ -100,6 +100,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import create_vector_table as cvt
+import vector_sql as vsql
 
 DEFAULT_DIMS = 2048
 DEFAULT_ROWS = 10_000
@@ -204,18 +205,45 @@ def verify(session, dims: int, top_k: int = 10, probe_scan: int = 256) -> None:
         probe_path = sample.column("doc_path")[probe_row].as_py()
         probe_cluster = probe_path.split("/")[1]
         query = sample.column(cvt.VECTOR_COLUMN)[probe_row].as_py()
+        indexed = table.vector_index is not None
+        # A similarity function scores an exact match 1.0; a distance scores 0.
+        expected_self = 0.0
 
-        hits = table.vector_search(vec=query, columns=["id", "doc_path"],
-                                   limit=top_k).read_all()
+        if indexed:
+            hits = table.vector_search(vec=query, columns=["id", "doc_path"],
+                                       limit=top_k).read_all()
+            dist_column = "vast_pysdk_vector_dist"
+
+    if not indexed:
+        # No index to search: fall back to a Query Engine scan, if this cluster
+        # ranks one of the distance functions correctly.
+        chosen = cvt.discover_distance_function(session, dims)
+        if chosen is None:
+            print("verify: no vector index and no usable distance function; "
+                  "skipping the cluster check")
+            return
+        function, descending = chosen
+        with session.transaction() as tx:
+            hits = vsql.nearest(
+                tx.adbc_conn.cursor,
+                ref=vsql.qe_table_ref(cvt.BUCKET_NAME, cvt.SCHEMA_NAME,
+                                      cvt.TABLE_NAME),
+                column=cvt.VECTOR_COLUMN, vec=query, dims=dims,
+                columns=["id", "doc_path"], limit=top_k,
+                function=function, descending=descending)
+        dist_column = "vector_dist"
+        expected_self = 1.0 if descending else 0.0
+        print(f"verify: brute-force scan via {function}")
 
     paths = hits.column("doc_path").to_pylist()
-    dists = hits.column("vast_pysdk_vector_dist").to_pylist()
+    dists = hits.column(dist_column).to_pylist()
     same = sum(1 for p in paths if p.split("/")[1] == probe_cluster)
     print(f"verify: probe {probe_path} (cluster {probe_cluster})")
     print(f"  top-{top_k} sharing the probe's cluster: {same}/{len(paths)}")
     print(f"  nearest distance {dists[0]:.6f}, farthest in top-{top_k} {dists[-1]:.6f}")
-    if dists[0] > 1e-5:
-        print("  WARNING: the probe did not retrieve itself at distance ~0")
+    if abs(dists[0] - expected_self) > 1e-5:
+        print(f"  WARNING: the probe did not retrieve itself "
+              f"(expected ~{expected_self:.0f}, got {dists[0]:.6f})")
 
 
 def report_shortfall(errors: list, inserted: int, args) -> None:
@@ -367,6 +395,10 @@ def main() -> None:
     parser.add_argument("--bucket", default=cvt.BUCKET_NAME)
     parser.add_argument("--schema", default=cvt.SCHEMA_NAME)
     parser.add_argument("--table", default=cvt.TABLE_NAME)
+    parser.add_argument("--allow-unindexed", action="store_true",
+                        help="with --create, accept a table with no vector "
+                             "index, as 5.4.x clusters produce; --verify then "
+                             "falls back to a brute-force scan")
     parser.add_argument("--create", action="store_true",
                         help="create the table if it does not exist")
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES,
@@ -412,7 +444,7 @@ def main() -> None:
     print(f"endpoints={len(endpoints)} target={target}")
 
     if args.create:
-        cvt.ensure_table(session, schema)
+        cvt.ensure_table(session, schema, args.allow_unindexed)
 
     # The table's real dimensions win over --dims; a mismatch is fatal because
     # the vector column is create-time schema and cannot be altered.

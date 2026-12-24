@@ -69,6 +69,8 @@ import vastdb
 import ibis
 from vastdb._internal import VectorIndexSpec
 
+import vector_sql as vsql
+
 # The ADBC layer cannot disable autocommit; the warning is expected and noisy.
 warnings.filterwarnings("ignore", message="Cannot disable autocommit")
 
@@ -215,8 +217,16 @@ def describe_index(table) -> str:
             f"sql_distance_function={index.sql_distance_function}")
 
 
-def verify_existing(table, expected_schema: pa.Schema) -> None:
-    """Fail closed unless an existing table matches the contract exactly."""
+def verify_existing(table, expected_schema: pa.Schema,
+                    allow_unindexed: bool = False) -> None:
+    """Fail closed unless an existing table matches the contract exactly.
+
+    Args:
+        table: The table to check.
+        expected_schema: The column layout the scripts require.
+        allow_unindexed: Accept a table with no vector index, for clusters that
+            cannot create one. Brute-force search is then the only read path.
+    """
     actual = table.columns()
     expected_fields = [(f.name, f.type) for f in expected_schema]
     actual_fields = [(f.name, f.type) for f in actual if not f.name.startswith("$")]
@@ -230,9 +240,14 @@ def verify_existing(table, expected_schema: pa.Schema) -> None:
 
     index = table.vector_index
     if index is None:
+        if allow_unindexed:
+            return
         raise SystemExit(
             f"{table.path} exists but carries no vector index. A vector index "
-            "cannot be added after creation; create a new versioned table.")
+            "cannot be added after creation; create a new versioned table.\n"
+            "If this is a 5.4.x cluster it has no vector index at all and "
+            "accepted the index silently. Pass --allow-unindexed to use a "
+            "brute-force Query Engine scan instead of an indexed search.")
     if index.column != VECTOR_COLUMN:
         raise SystemExit(
             f"{table.path} indexes column {index.column!r}, expected {VECTOR_COLUMN!r}.")
@@ -247,23 +262,47 @@ def is_invalid_metric_error(exc: Exception) -> bool:
     return "distance metric" in text or "supported metrics" in text
 
 
-def find_existing(session, expected_schema: pa.Schema):
-    """Return (path, metric) if a compatible table is already present, else None."""
+def find_existing(session, expected_schema: pa.Schema,
+                  allow_unindexed: bool = False):
+    """Return (path, metric) if a compatible table is already present, else None.
+
+    The metric is None when the table carries no vector index and
+    allow_unindexed let it through.
+    """
     with session.transaction() as tx:
         namespace = tx.bucket(BUCKET_NAME).create_schema(
             SCHEMA_NAME, fail_if_exists=False)
         existing = namespace.table(TABLE_NAME, fail_if_missing=False)
         if existing is None:
             return None
-        verify_existing(existing, expected_schema)
-        print(f"table already present: {existing.path}")
-        print(f"  vector index: {describe_index(existing)}")
-        return existing.path, existing.vector_index.distance_metric
+        # Carry a verification failure out of the transaction before raising:
+        # an exception crossing the context manager makes the SDK log a
+        # rollback traceback, which buries the message.
+        try:
+            verify_existing(existing, expected_schema, allow_unindexed)
+        except SystemExit as exc:
+            problem = exc
+        else:
+            problem = None
+            index = existing.vector_index
+            path, metric = existing.path, (index.distance_metric if index else None)
+            description = describe_index(existing)
+
+    if problem is not None:
+        raise problem
+    print(f"table already present: {path}")
+    print(f"  vector index: {description}")
+    return path, metric
 
 
-def ensure_table(session, expected_schema: pa.Schema):
-    """Idempotently create the vector table. Returns (table_path, metric, created)."""
-    found = find_existing(session, expected_schema)
+def ensure_table(session, expected_schema: pa.Schema,
+                 allow_unindexed: bool = False):
+    """Idempotently create the vector table. Returns (table_path, metric, created).
+
+    The metric is None when the cluster produced an unindexed table and
+    allow_unindexed accepted it.
+    """
+    found = find_existing(session, expected_schema, allow_unindexed)
     if found is not None:
         return found[0], found[1], False
 
@@ -283,10 +322,20 @@ def ensure_table(session, expected_schema: pa.Schema):
                 )
                 # fail_if_exists=False can hand back another actor's table, so
                 # verify even on the path where we appear to be the creator.
-                verify_existing(table, expected_schema)
-                path = table.path
-                accepted = table.vector_index.distance_metric
-                description = describe_index(table)
+                try:
+                    verify_existing(table, expected_schema, allow_unindexed)
+                except SystemExit as exc:
+                    # Same reason as in find_existing: raise outside the
+                    # transaction so the message is not buried in a rollback.
+                    problem = exc
+                else:
+                    problem = None
+                    path = table.path
+                    index = table.vector_index
+                    accepted = index.distance_metric if index else None
+                    description = describe_index(table)
+            if problem is not None:
+                raise problem
         except SystemExit:
             raise
         except Exception as exc:
@@ -299,6 +348,12 @@ def ensure_table(session, expected_schema: pa.Schema):
             print(f"cluster rejected metric {note}")
         print(f"created {path}")
         print(f"  vector index: {description}")
+        if accepted is None:
+            # 5.4.x accepts the spec for any metric, invalid ones included, and
+            # creates the table without an index. There is no error to catch.
+            print(f"  NOTE: this cluster ignored the {metric!r} index request "
+                  "rather than refusing it; the table has no index and only a "
+                  "brute-force scan can search it.")
         return path, accepted, True
 
     raise SystemExit(
@@ -306,8 +361,79 @@ def ensure_table(session, expected_schema: pa.Schema):
         + "\n  ".join(rejected))
 
 
-def smoke_test(dims: int, metric: str, rows: int = 8) -> None:
-    """Insert deterministic normalized rows, then run one indexed search."""
+def discover_distance_function(session, dims: int):
+    """Find a Query Engine distance function this cluster ranks correctly.
+
+    Probes with a vector already stored in the table: the row it came from must
+    come back first, which tests the sort direction as well as the function's
+    presence. Needs at least one row to probe with.
+
+    Args:
+        session: An ADBC-enabled session.
+        dims: Width of the vector column.
+
+    Returns:
+        (function_name, descending) for the accepted function, or None when the
+        table is empty or no candidate ranked the probe first.
+    """
+    ref = vsql.qe_table_ref(BUCKET_NAME, SCHEMA_NAME, TABLE_NAME)
+    with session.transaction() as tx:
+        table = tx.bucket(BUCKET_NAME).schema(SCHEMA_NAME).table(TABLE_NAME)
+        sample = table.select(columns=["id", VECTOR_COLUMN],
+                              limit_rows=1).read_all()
+        if sample.num_rows == 0:
+            print("cannot discover a distance function: the table is empty. "
+                  "Load rows first, then re-run.")
+            return None
+        probe_id = sample.column("id")[0].as_py()
+        probe_vec = sample.column(VECTOR_COLUMN)[0].as_py()
+        cursor = tx.adbc_conn.cursor
+
+        def run_probe(function, descending):
+            hits = vsql.nearest(cursor, ref=ref, column=VECTOR_COLUMN,
+                                vec=probe_vec, dims=dims, columns=["id"],
+                                limit=3, function=function, descending=descending)
+            ids = hits.column("id").to_pylist()
+            return ids.index(probe_id) if probe_id in ids else None
+
+        print("discovering a brute-force distance function...")
+        chosen = vsql.choose_distance_function(
+            run_probe, on_reject=lambda fn, why: print(f"  rejected {fn}: {why}"))
+
+    if chosen is None:
+        print("no candidate distance function ranked the probe row first; "
+              "brute-force search is not available on this cluster.")
+        return None
+    function, descending = chosen
+    print(f"  using {function} ordered "
+          f"{'DESC' if descending else 'ASC'} (probe ranked first)")
+    return chosen
+
+
+def brute_force_smoke(dims: int, chosen, rows: int = 8) -> None:
+    """Search the sample rows with a brute-force scan instead of an index."""
+    function, descending = chosen
+    ref = vsql.qe_table_ref(BUCKET_NAME, SCHEMA_NAME, TABLE_NAME)
+    session = connect(use_adbc=True)
+    with session.transaction() as tx:
+        table = tx.bucket(BUCKET_NAME).schema(SCHEMA_NAME).table(TABLE_NAME)
+        sample = table.select(columns=[VECTOR_COLUMN],
+                              predicate=ibis._.id == 0).read_all()
+        query = sample.column(VECTOR_COLUMN)[0].as_py()
+        hits = vsql.nearest(tx.adbc_conn.cursor, ref=ref, column=VECTOR_COLUMN,
+                            vec=query, dims=dims,
+                            columns=["id", "model", "doc_path"], limit=3,
+                            function=function, descending=descending)
+    print(f"brute-force search mode=query_engine_scan function={function} "
+          f"order={'DESC' if descending else 'ASC'}")
+    print(hits.to_pandas().to_string(index=False))
+
+
+def smoke_test_rows(dims: int, rows: int = 8):
+    """Insert deterministic normalized sample rows. Returns their vectors.
+
+    Safe to re-run: the rows occupy ids 0..rows-1 and are not inserted twice.
+    """
     schema = build_schema(dims)
     rng = np.random.default_rng(0)
     vectors = normalize(rng.standard_normal((rows, dims)))
@@ -334,6 +460,13 @@ def smoke_test(dims: int, metric: str, rows: int = 8) -> None:
         else:
             table.insert(batch)
             print(f"inserted {rows} normalized rows")
+    return vectors
+
+
+def smoke_test(dims: int, metric: str, rows: int = 8) -> None:
+    """Insert deterministic normalized rows, then run one indexed search."""
+    vectors = smoke_test_rows(dims, rows)
+    session = connect(use_adbc=True)
 
     query = vectors[0].tolist()
     with session.transaction() as tx:
@@ -374,6 +507,10 @@ def main() -> None:
     parser.add_argument("--table", default=TABLE_NAME)
     parser.add_argument("--smoke-test", action="store_true",
                         help="insert sample rows and run one indexed search")
+    parser.add_argument("--allow-unindexed", action="store_true",
+                        help="accept a table with no vector index, as 5.4.x "
+                             "clusters produce, and search it by brute-force "
+                             "Query Engine scan")
     args = parser.parse_args()
 
     # argparse defaults already carry the env values, so a flag wins over the
@@ -386,7 +523,18 @@ def main() -> None:
     print(f"endpoint={_env('VASTDB_ENDPOINT')} "
           f"target={BUCKET_NAME}/{SCHEMA_NAME}/{TABLE_NAME} dims={args.dims}")
 
-    _, metric, _ = ensure_table(connect(use_adbc=False), schema)
+    _, metric, _ = ensure_table(connect(use_adbc=False), schema,
+                                args.allow_unindexed)
+
+    if metric is None:
+        print("no vector index on this table; searches must scan. Every query "
+              "reads every row, so cost grows with the row count.")
+        if args.smoke_test:
+            smoke_test_rows(args.dims)
+            chosen = discover_distance_function(connect(use_adbc=True), args.dims)
+            if chosen is not None:
+                brute_force_smoke(args.dims, chosen)
+        return
 
     if metric in NORMALIZED_METRICS:
         print(f"NOTE: index metric is {metric!r}, not native cosine. Ranking matches "
