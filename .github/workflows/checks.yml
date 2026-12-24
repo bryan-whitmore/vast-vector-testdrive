@@ -28,8 +28,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install test dependencies
-        # The suite covers pure logic only: no cluster, no vastdb, no network.
-        run: python -m pip install --quiet pytest
+      - name: Install dependencies
+        # The suite exercises pure logic and touches no cluster, but it
+        # imports the scripts, and those import the SDK at module scope.
+        run: python -m pip install --quiet pytest numpy pyarrow ibis-framework vastdb
       - name: Run unit tests
         run: python -m pytest tests/ -q
