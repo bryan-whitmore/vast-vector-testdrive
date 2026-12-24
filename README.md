@@ -56,6 +56,7 @@ scripts measure and print their own.
 | `create_vector_table.py` | Creates the cosine-indexed table idempotently, verifies an existing table against the expected contract, and optionally smoke-tests it with a real insert and search. |
 | `generate_vector_data.py` | Generates clustered, unit-normalized synthetic embeddings with provenance metadata and inserts them in batches. Needs an existing table unless given `--create`. Resumes from the highest id already present. |
 | `query_vector_rolling.py` | Runs N-nearest-neighbour queries through M parallel sessions while a background thread rolls the population of query vectors, then reports throughput and latency percentiles. |
+| `vector_sql.py` | Query Engine fallbacks for clusters with no vector index: distance-function discovery, brute-force scan SQL, and one-line summaries of the server's backtrace-wrapped errors. |
 
 Table schema created by the first script:
 
@@ -133,6 +134,8 @@ table, because none of those can be altered in place.
 
 `--smoke-test` inserts a handful of rows and runs one indexed search, which is
 the cheapest way to confirm the whole path works before loading anything real.
+On a cluster with no vector index it runs a brute-force scan instead, with
+`--allow-unindexed`.
 Those rows are easy to identify (`model = 'smoke-model'`) and delete afterwards.
 
 ### 2. Generate data
@@ -199,6 +202,40 @@ mean something.
 `Ctrl-C` stops cleanly and still prints the full report. The generator behaves
 the same way: one interrupt lets in-flight batches finish, then reports what
 landed and how to add the rest.
+
+## Clusters without a vector index
+
+VAST 5.4.x has no vector index, and it does not refuse one. `create_table` with
+a `VectorIndexSpec` returns success for every metric, an invalid one included,
+and the table arrives with no index. Nothing fails, so only reading
+`table.vector_index` back detects it. The scripts do exactly that, and
+`create_vector_table.py` stops rather than hand you a table you believe is
+indexed.
+
+Pass `--allow-unindexed` to accept such a table and search it by brute-force
+scan instead:
+
+```bash
+python create_vector_table.py --dims 1152 --allow-unindexed --smoke-test
+```
+
+The distance functions work on those clusters even though the index does not.
+`generate_vector_data.py --verify` and `query_vector_rolling.py` both detect a
+missing index and switch to a Query Engine scan on their own, reporting
+`mode query_engine_scan` in place of `mode vector_search`.
+
+Which function to call is discovered, not assumed. The scripts probe the
+cluster with a vector already stored in the table and keep the first candidate
+that ranks that row first, which tests the sort direction as well as the
+function's presence: a similarity sorts `DESC` and a distance sorts `ASC`, and
+getting that backwards returns the farthest rows while still looking like a
+working search. A function whose ranking cannot be confirmed is not used.
+
+Read the throughput from a scan run for what it is. Every query reads every
+row, so latency tracks the row count. Measured at 1152 dims, top-10, over
+10,000 rows: roughly 72 ms fixed cost plus 4.8 ms per thousand rows, which puts
+a million rows near five seconds per query. Scan numbers do not compare with
+indexed numbers.
 
 ## Scaling across client cores and CNodes
 

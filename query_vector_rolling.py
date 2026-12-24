@@ -45,8 +45,10 @@ import threading
 import time
 
 import ibis
+import pyarrow.compute as pc
 
 import create_vector_table as cvt
+import vector_sql as vsql
 
 DEFAULT_POPULATION = 100
 DEFAULT_ROLL_EVERY = 100
@@ -223,15 +225,55 @@ def sampler_thread(
         ready.set()
 
 
+def id_domain(table, cursor, bucket: str, schema: str, name: str):
+    """Lowest id, highest id and row count.
+
+    One Query Engine aggregate answers this in a single pass. VAST 5.4.x
+    rejects it with "The operator 'UNGROUPED_AGGREGATE' ... is currently not
+    supported", so fall back to reading the id column over the tabular RPC
+    path. That reads a whole column and costs seconds on a large table, which
+    is why it is the fallback rather than the default.
+
+    Args:
+        table: The open table, for the RPC fallback.
+        cursor: A Query Engine cursor on the same transaction.
+        bucket: Database (bucket) name.
+        schema: Schema name.
+        name: Table name.
+
+    Returns:
+        (id_lo, id_hi, total). id_lo is None when the table is empty.
+    """
+    ref = vsql.qe_table_ref(bucket, schema, name)
+    try:
+        cursor.execute(f'SELECT min(id) AS lo, max(id) AS hi, count(*) AS n FROM {ref}')
+        domain = cursor.fetch_arrow_table().to_pydict()
+        return domain["lo"][0], domain["hi"][0], domain["n"][0]
+    except Exception as exc:  # noqa: BLE001 - any failure falls back
+        print(f"id range by aggregate unavailable ({vsql.summarize_server_error(exc)});"
+              " reading the id column instead")
+
+    ids = table.select(columns=["id"]).read_all().column("id")
+    if len(ids) == 0:
+        return None, None, 0
+    return pc.min(ids).as_py(), pc.max(ids).as_py(), len(ids)
+
+
 def worker_thread(
     *, worker: int, pool: VectorPool, stats: Stats, stop: threading.Event,
     neighbors: int, roll_every: int, requests: queue.Queue,
     tx_refresh: int, counter: dict, counter_lock: threading.Lock,
-    index_info: dict, endpoint: str,
+    index_info: dict, endpoint: str, scan=None, dims: int = 0,
 ) -> None:
-    """One query session: draw a vector, fetch its N nearest neighbours, repeat."""
+    """One query session: draw a vector, fetch its N nearest neighbours, repeat.
+
+    With `scan` set to (function, descending) the session brute-forces through
+    Query Engine SQL instead of calling vector_search, for a cluster whose
+    tables carry no index.
+    """
     session = cvt.connect(use_adbc=True, endpoint=endpoint)
     served = 0
+    ref = vsql.qe_table_ref(cvt.BUCKET_NAME, cvt.SCHEMA_NAME, cvt.TABLE_NAME)
 
     while not stop.is_set():
         with session.transaction() as tx:
@@ -239,8 +281,15 @@ def worker_thread(
                 stats.tx_opens += 1
             table = tx.bucket(cvt.BUCKET_NAME).schema(cvt.SCHEMA_NAME).table(cvt.TABLE_NAME)
             table.reload_stats()
-            index_info.setdefault("metric", table.vector_index.distance_metric)
-            index_info.setdefault("sql_fn", table.vector_index.sql_distance_function)
+            if scan is None:
+                index_info.setdefault("mode", "vector_search")
+                index_info.setdefault("metric", table.vector_index.distance_metric)
+                index_info.setdefault("sql_fn",
+                                      table.vector_index.sql_distance_function)
+            else:
+                index_info.setdefault("mode", "query_engine_scan")
+                index_info.setdefault("metric", "none (no index)")
+                index_info.setdefault("sql_fn", scan[0])
 
             # Reuse this transaction until tx_refresh queries have run through it.
             while not stop.is_set() and (tx_refresh <= 0 or served < tx_refresh):
@@ -248,8 +297,16 @@ def worker_thread(
                 _, vector = pool.sample()
                 try:
                     search_began = time.perf_counter()
-                    hits = table.vector_search(vec=vector, columns=RESULT_COLUMNS,
-                                               limit=neighbors).read_all()
+                    if scan is None:
+                        hits = table.vector_search(vec=vector,
+                                                   columns=RESULT_COLUMNS,
+                                                   limit=neighbors).read_all()
+                    else:
+                        hits = vsql.nearest(
+                            tx.adbc_conn.cursor, ref=ref,
+                            column=cvt.VECTOR_COLUMN, vec=vector, dims=dims,
+                            columns=RESULT_COLUMNS, limit=neighbors,
+                            function=scan[0], descending=scan[1])
                     search_ms = (time.perf_counter() - search_began) * 1000
                 except Exception:
                     with stats.lock:
@@ -331,18 +388,27 @@ def main() -> None:
                 "VASTDB_SCHEMA and VASTDB_TABLE, and that the table was created "
                 "with create_vector_table.py.") from exc
         index = table.vector_index
-        if index is None:
-            raise SystemExit(f"{target} has no vector index; nothing to search")
         dims = table.columns().field(cvt.VECTOR_COLUMN).type.list_size
         cursor = tx.adbc_conn.cursor
-        cursor.execute(f'SELECT min(id) AS lo, max(id) AS hi, count(*) AS n '
-                       f'FROM "{args.bucket}/{args.schema}"."{args.table}"')
-        domain = cursor.fetch_arrow_table().to_pydict()
-    id_lo, id_hi, total = domain["lo"][0], domain["hi"][0], domain["n"][0]
+        id_lo, id_hi, total = id_domain(table, cursor, args.bucket, args.schema,
+                                        args.table)
     if id_lo is None:
         raise SystemExit(f"{target} is empty; load it with generate_vector_data.py")
-    print(f"index: column={index.column} metric={index.distance_metric} "
-          f"sql_distance_function={index.sql_distance_function}")
+    scan = None
+    if index is None:
+        # 5.4.x has no vector index. Search by scanning, if the cluster ranks
+        # one of the distance functions correctly.
+        print(f"{target} has no vector index; falling back to a scan")
+        scan = cvt.discover_distance_function(probe, dims)
+        if scan is None:
+            raise SystemExit(
+                f"{target} has no vector index and no usable Query Engine "
+                "distance function, so there is no way to search it.")
+        print("NOTE: every query reads every row. Latency grows with the row "
+              "count, so these numbers do not compare with an indexed run.")
+    else:
+        print(f"index: column={index.column} metric={index.distance_metric} "
+              f"sql_distance_function={index.sql_distance_function}")
     print(f"table: {total:,} rows, {dims} dims, ids {id_lo}-{id_hi}")
 
     pool = VectorPool()
@@ -372,6 +438,7 @@ def main() -> None:
         worker=i, pool=pool, stats=stats, stop=stop, neighbors=args.neighbors,
         roll_every=args.roll_every, requests=requests, tx_refresh=args.tx_refresh,
         counter=counter, counter_lock=counter_lock, index_info=index_info,
+        scan=scan, dims=dims,
         endpoint=endpoints[i % len(endpoints)]),
         name=f"session-{i}", daemon=True) for i in range(args.sessions)]
 
@@ -421,7 +488,8 @@ def main() -> None:
           f"min {min(samples):.1f}  max {max(samples):.1f} ms")
     print(f"loop latency    mean {statistics.fmean(stats.loop_ms):.1f} ms "
           f"(search + pool draw)")
-    print(f"mode            vector_search metric={index_info.get('metric')} "
+    print(f"mode            {index_info.get('mode')} "
+          f"metric={index_info.get('metric')} "
           f"sql_distance_function={index_info.get('sql_fn')}")
     requested = done // args.roll_every
     print(f"population      {len(pool)} vectors, {pool.swaps} rolled of "
